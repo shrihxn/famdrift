@@ -98,7 +98,7 @@ Generated on filtered KronoDroid (`38,434` samples, `67` families; seeds `42–5
 | `XGB_u_exact_b64` | `XGBoost` | 27.88 | **+2.23** | 23.17 | +0.30 | 36.45 | -3.34 | 18.48 | 9.83× |
 | **`FastDriftBlend`** | `RF100` | 27.61 | -1.79 | **26.17** | **+2.53** | 45.60 | +1.49 | 28.54¹ | **6.37×** |
 
-¹ *End-to-end member runtime sum (`temporal_le2016` baseline reference: `181.75 s/seed`; excl. `XGB`, fast suite = `12.67 s/seed` / **`14.35×`**).*
+¹ *End-to-end member runtime sum. `speedup_x` divides `run_log.txt`'s 5-model combined `temporal_le2016` baseline runtime (`181.75 s/seed`; excl. `XGB`, fast suite = `12.67 s/seed` / **`14.35×`**). By contrast, [fast_speed_vs_accuracy.png](../results/figures/fast_speed_vs_accuracy.png) plots single-model probe reference times (`88.1–129.6 s/seed`).*
 
 ### Other Regimes (10-seed Mean)
 

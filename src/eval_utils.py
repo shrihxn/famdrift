@@ -190,8 +190,11 @@ def bootstrap_from_weights(
         out=np.full(n_boot, np.nan, dtype=np.float64),
         where=valid_w,
     )
+    maj_idx = int(train_maj_cls)
+    if not (0 <= maj_idx < n_cls):
+        raise ValueError(f"train_maj_cls ({maj_idx}) out of range [0, {n_cls - 1}]")
     train_maj_arr = 100.0 * np.divide(
-        true_counts[:, int(train_maj_cls)],
+        true_counts[:, maj_idx],
         w_sum,
         out=np.full(n_boot, np.nan, dtype=np.float64),
         where=valid_w,

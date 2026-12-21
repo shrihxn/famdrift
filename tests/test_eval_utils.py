@@ -317,3 +317,12 @@ def test_engineered_features_and_sample_weights() -> None:
 
     with pytest.raises(ValueError, match="half_life"):
         data_prep.compute_temporal_recency_weights(yrs, half_life=0.0)
+
+
+def test_bootstrap_from_weights_train_maj_cls_bounds() -> None:
+    y_true = np.array([0, 1, 2, 0], dtype=np.int64)
+    bw = np.ones((2, 4), dtype=np.float64)
+    with pytest.raises(ValueError, match="train_maj_cls"):
+        eval_utils.bootstrap_from_weights(y_true, {"m": y_true}, 3, [0, 1, 2], bw, train_maj_cls=-1)
+    with pytest.raises(ValueError, match="train_maj_cls"):
+        eval_utils.bootstrap_from_weights(y_true, {"m": y_true}, 3, [0, 1, 2], bw, train_maj_cls=3)

@@ -854,7 +854,7 @@ def load_or_tune_temporal_hyperparams(
 
     if use_cache:
         resolved_cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_suffix(".json.tmp")
+        tmp_path = cache_path.with_name(f"{cache_path.stem}.{os.getpid()}.json.tmp")
         with tmp_path.open("w", encoding="utf-8") as fh:
             json.dump(tuned, fh, indent=2, sort_keys=True)
         os.replace(tmp_path, cache_path)
@@ -911,7 +911,11 @@ def _calibrate_oof_sigmoid_cv3(
     cal.fit(X_tr, y_tr_map)
     cls_map = trained_classes[np.asarray(cal.classes_, dtype=np.intp)]
     return {
-        k: pad_proba_to_full_classes(cal.predict_proba(X_arr), cls_map, n_classes)
+        k: (
+            np.empty((0, n_classes), dtype=np.float64)
+            if X_arr.shape[0] == 0
+            else pad_proba_to_full_classes(cal.predict_proba(X_arr), cls_map, n_classes)
+        )
         for k, X_arr in X_eval.items()
     }
 
@@ -1257,12 +1261,8 @@ def run_extended_benchmark_on_frame(
         X_tr_e_u, y_tr_e_u, w_tr_e_u = collapse_exact_xy(X_tr_eng, y_tr, weight_power=1.0)
         X_tr_vp05_u, y_tr_vp05_u, w_tr_vp05_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_vec_p05)
         X_tr_vp10_u, y_tr_vp10_u, w_tr_vp10_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_vec_p10)
-        X_tr_vl05_u, y_tr_vl05_u, w_tr_vl05_u = collapse_exact_xy(
-            X_tr_base, y_tr, weight_power=0.5, normalize_weights=True
-        )
-        X_tr_vl10_u, y_tr_vl10_u, w_tr_vl10_u = collapse_exact_xy(
-            X_tr_base, y_tr, weight_power=0.0, normalize_weights=True
-        )
+        X_tr_vl05_u, y_tr_vl05_u, w_tr_vl05_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_vl_p05)
+        X_tr_vl10_u, y_tr_vl10_u, w_tr_vl10_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_vl_p10)
         X_tr_rec_u, y_tr_rec_u, w_tr_rec_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_recency)
 
     # Precompute calibration split (<=2015 -> 2016) with fallback for tiny synthetic fixtures

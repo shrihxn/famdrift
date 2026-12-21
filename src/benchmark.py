@@ -1246,7 +1246,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="kronodroid",
         help="Dataset for --mode fast (default: kronodroid).",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.dataset != "kronodroid" and args.mode != "fast":
+        parser.error("--dataset synthetic is only supported with --mode fast.")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> None:

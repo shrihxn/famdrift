@@ -461,3 +461,72 @@ def test_benchmark_and_extended_fast_cli_flags() -> None:
 
     e_default = extended_models.parse_args([])
     assert e_default.fast is False
+
+
+def test_fast_models_comma_separated_seeds() -> None:
+    ns_comma = fast_models._build_parser().parse_args(["--seeds", "42,43"])
+    assert fast_models._parse_seed_tokens(ns_comma.seeds) == [42, 43]
+    ns_space = fast_models._build_parser().parse_args(["--seeds", "42", "44"])
+    assert fast_models._parse_seed_tokens(ns_space.seeds) == [42, 44]
+    ns_default = fast_models._build_parser().parse_args([])
+    assert fast_models._parse_seed_tokens(ns_default.seeds) is None
+
+
+def test_fast_models_build_comparison_df_isolated_tables_dir(tmp_path: Path) -> None:
+    tables_dir = tmp_path / "results" / "tables"
+    tables_dir.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "regime": "temporal_le2016",
+                "window": "POOLED_2017_2020",
+                "model": "ET18",
+                "acc_mean": 28.0,
+                "mf1_present_mean": 21.5,
+            },
+            {
+                "regime": "temporal_le2016",
+                "window": "POOLED_2017_2020_excl_SMSreg",
+                "model": "ET18",
+                "acc_mean": 41.0,
+                "mf1_present_mean": 23.0,
+            },
+        ]
+    ).to_csv(tables_dir / "metrics_summary.csv", index=False)
+
+    fast_ms = pd.DataFrame(
+        [
+            {
+                "regime": "temporal_le2016",
+                "window": "POOLED_2017_2020",
+                "model": "ET200_u_exact_172",
+                "acc_mean": 29.0,
+                "mf1_present_mean": 23.0,
+            },
+            {
+                "regime": "temporal_le2016",
+                "window": "POOLED_2017_2020_excl_SMSreg",
+                "model": "ET200_u_exact_172",
+                "acc_mean": 41.5,
+                "mf1_present_mean": 24.0,
+            },
+        ]
+    )
+    fast_tm = pd.DataFrame(
+        [{"regime": "temporal_le2016", "model": "ET200_u_exact_172", "total_sec": 2.5}]
+    )
+    comp = fast_models._build_comparison_df(
+        fast_ms, fast_tm, dataset="kronodroid", tables_dir=tables_dir, include_timing=True
+    )
+    assert len(comp) == 1
+    assert np.isnan(comp.loc[0, "base_sec_per_seed"])
+    assert np.isnan(comp.loc[0, "speedup_x"])
+
+
+def test_benchmark_rejects_synthetic_outside_fast_mode() -> None:
+    with pytest.raises(SystemExit) as exc:
+        benchmark.parse_args(["--mode", "all", "--dataset", "synthetic"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc2:
+        benchmark.parse_args(["--mode", "baseline", "--dataset", "synthetic"])
+    assert exc2.value.code == 2

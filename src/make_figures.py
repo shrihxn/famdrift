@@ -460,7 +460,17 @@ def fig6_extended_model_comparison(ext_ms: pd.DataFrame, out_dir: Path = RESULTS
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
 
-    fig.suptitle("Extended Benchmark: Temporal Model & Ablation Comparison\n(Pooled 2017-2020, Seed 42)", fontsize=11.0, fontweight="bold", y=0.99)
+    sd_col = _pick_col(pooled, ("acc_std",))
+    has_multi_seed = bool(
+        sd_col is not None and pd.to_numeric(pooled[sd_col], errors="coerce").notna().any()
+    )
+    seed_note = "Multi-seed" if has_multi_seed else "Single-seed"
+    fig.suptitle(
+        f"Extended Benchmark: Temporal Model & Ablation Comparison\n(Pooled 2017-2020, {seed_note})",
+        fontsize=11.0,
+        fontweight="bold",
+        y=0.99,
+    )
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
     save_fig(fig, "extended_model_comparison.png", out_dir=out_dir)
 
@@ -1143,10 +1153,10 @@ def fig8_fast_speed_vs_accuracy(
         fig.text(
             0.5,
             -0.015,
-            "Note: Baseline per-seed times use measured probe references (RFECV 87.5s + model fit); fast times from fast_timing_log.csv.",
+            "Note: Plot uses single-model baseline probe refs (RFECV 87.5s + fit); CSV speedup_x divides 5-model suite time (181.75s/seed).",
             ha="center",
             va="top",
-            fontsize=7.6,
+            fontsize=7.4,
             color="#475569",
         )
     save_fig(fig, "fast_speed_vs_accuracy.png", out_dir=out_dir)

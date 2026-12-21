@@ -577,7 +577,8 @@ def _fit_predict_fast_suite_for_seed(
     n_num = min(N_NUMERIC, X_tr.shape[1])
     t_tf = time.perf_counter()
     X_u_p1_tf, [X_te_u_tf] = fit_transform_tfidf_permissions(X_u_p1, [X_te_u], n_numeric=n_num)
-    X_u_p05_tf, _ = fit_transform_tfidf_permissions(X_u_p05, [], n_numeric=n_num)
+    # X_u_p05 shares the exact same unique rows and sorted key order as X_u_p1.
+    X_u_p05_tf = X_u_p1_tf
     tf_sec = time.perf_counter() - t_tf
 
     # 3. ET200_u_tfidf (best excl_SMSreg)
@@ -945,7 +946,10 @@ def _build_comparison_df(
         return pd.DataFrame(columns=list(_COMPARISON_COLS))
 
     base_df = pd.read_csv(base_path)
-    base_sec_map = _parse_baseline_regime_sec_per_seed(DIAG_DIR / "run_log.txt") if include_timing else {}
+    diag_log = Path(tables_dir).parent / "diagnostics" / "run_log.txt"
+    if not diag_log.exists() and Path(tables_dir).resolve() == TABLES_DIR.resolve():
+        diag_log = DIAG_DIR / "run_log.txt"
+    base_sec_map = _parse_baseline_regime_sec_per_seed(diag_log) if include_timing else {}
 
     def _lookup(df: pd.DataFrame, regime: str, window: str, model: str, col: str) -> float:
         sub = df[(df["regime"] == regime) & (df["window"] == window) & (df["model"] == model)]
@@ -1214,11 +1218,23 @@ def run_fast_benchmark(
     return metrics_df, timing_df, comparison_df
 
 
+def _parse_seed_tokens(tokens: Sequence[str] | None) -> list[int] | None:
+    if not tokens:
+        return None
+    out: list[int] = []
+    for tok in tokens:
+        for part in str(tok).split(","):
+            part = part.strip()
+            if part:
+                out.append(int(part))
+    return out or None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run FastDrift compressed model benchmark.")
     parser.add_argument(
-        "--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS),
-        help="Random seeds to evaluate (default: 42..51).",
+        "--seeds", nargs="+", default=None,
+        help="Random seeds (space- or comma-separated, e.g. --seeds 42 43 or --seeds 42,43; default: 42..51).",
     )
     parser.add_argument(
         "--selector", choices=["mdi_et100", "rfecv_u", "none"], default="mdi_et100",
@@ -1253,9 +1269,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = _build_parser().parse_args(argv)
+    seeds = _parse_seed_tokens(args.seeds)
     metrics_df, _, _ = run_fast_benchmark(
         dataset=args.dataset,
-        seeds=args.seeds,
+        seeds=seeds,
         selector=args.selector,
         include_gbdt=not args.no_gbdt,
         use_cache=not args.no_cache,

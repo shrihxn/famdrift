@@ -526,3 +526,43 @@ def test_baseline_csv_schema_regression() -> None:
         cols = pd.read_csv(path, nrows=0).columns.tolist()
         assert len(cols) == expected_counts[fname], f"{fname}: expected {expected_counts[fname]} cols, got {len(cols)}"
         assert cols == exp_cols
+
+
+def test_calibrate_oof_sigmoid_cv3_empty_eval() -> None:
+    from sklearn.ensemble import ExtraTreesClassifier
+
+    rng = np.random.default_rng(7)
+    X_tr = rng.normal(size=(30, 4)).astype(np.float32)
+    y_tr = np.repeat(np.arange(3, dtype=np.int64), 10)
+    est = ExtraTreesClassifier(n_estimators=10, random_state=7)
+    out = extended_models._calibrate_oof_sigmoid_cv3(
+        est,
+        X_tr,
+        y_tr,
+        {"empty": np.empty((0, 4), dtype=np.float32), "nonempty": X_tr[:5]},
+        n_classes=4,
+        seed=7,
+    )
+    assert out["empty"].shape == (0, 4)
+    assert out["nonempty"].shape == (5, 4)
+    np.testing.assert_allclose(out["nonempty"].sum(axis=1), 1.0, atol=1e-12)
+
+
+def test_extended_fast_invdup_veclbl_weight_sum_parity() -> None:
+    X_base = np.array(
+        [
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 1.0],
+            [2.0, 1.0],
+            [3.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    y_tr = np.array([0, 0, 1, 1, 1, 2], dtype=np.int64)
+    for power in (0.5, 1.0):
+        w_raw = data_prep.compute_inverse_duplicate_weights(X_base, y=y_tr, mode="vec_label", power=power)
+        _, _, w_u = extended_models._collapse_xy_with_summed_weights(X_base, y_tr, w_raw)
+        assert float(w_u.sum()) == pytest.approx(float(w_raw.sum()), rel=1e-12)
+        assert float(w_u.sum()) == pytest.approx(float(len(y_tr)), rel=1e-12)
