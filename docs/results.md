@@ -137,3 +137,39 @@ Single-seed (`--seeds 42`, `4,195.66 s` / `~70 min`) evaluation; between-seed `*
 - **Risk-Coverage / AURC (`ET500_all172`):**
   - `POOLED_2017_2020`: `AURC` `0.550` (Uncalibrated) → **`0.518`** (`TemperatureScaling_2016`), reaching **`54.55%`** retained accuracy at `40.0%` coverage (vs. `29.51%` at `100%`).
   - `POOLED_2017_2020_excl_SMSreg`: Uncalibrated `AURC = 0.401`, reaching **`64.32%`** retained accuracy at `40.7%` coverage (vs. `38.71%` at `100%`).
+
+---
+
+## Dual-Track `v2` Results (10-seed `42–51`, `drift_models_v2.py`)
+
+Strictly separates **Track 1 (`inductive`, zero test access)** from **Track 2 (`transductive_label_shift`, unlabeled `X_batch` only, zero `y_test`)**, with all transforms, tuning grids, temperatures, simplex stacking weights, and recency half-life fit on `<=2016` expanding CV. Sources: [v2_metrics_summary.csv](../results/tables/v2_metrics_summary.csv), [v2_calibration_rejection_aut.csv](../results/tables/v2_calibration_rejection_aut.csv), [v2_label_shift_priors.csv](../results/tables/v2_label_shift_priors.csv), [v2_vs_baseline_comparison.csv](../results/tables/v2_vs_baseline_comparison.csv), [v2_timing_log.csv](../results/tables/v2_timing_log.csv), [v2_inductive_and_shift_comparison.png](../results/figures/v2_inductive_and_shift_comparison.png), and [v2_calibration_rejection_priors.png](../results/figures/v2_calibration_rejection_priors.png).
+
+### Temporal Pooled & `SMSreg`-Excluded (`POOLED_2017_2020`, `n=8,921`; `excl_SMSreg`, `n=4,335`)
+
+| Track | Model | Pooled Acc (%) ± SD [95% CI] | Kappa (%) | Macro-F1 (%) ± SD [95% CI] | Excl. `SMSreg` (%) ± SD [95% CI] | Dedup Temp. (%) |
+|---|---|---:|---:|---:|---:|---:|
+| Inductive | `ET500_raw_172` | 30.11 ± 0.99 [23.58, 36.78] | 14.81 | **23.73** ± 0.24 [16.17, 26.69] | 40.91 ± 1.26 [34.56, 45.75] | 29.76 |
+| Inductive | `ET500_tfidf_172` | 28.68 ± 1.64 [22.94, 34.93] | 17.03 | 22.18 ± 0.64 [14.69, 25.00] | 50.21 ± 3.35 [45.29, 53.75] | 29.04 |
+| Inductive | **`ET500_rich182`** | 29.68 ± 0.60 [23.64, 35.88] | **18.56** | 22.15 ± 0.17 [14.92, 24.98] | **52.25** ± 1.03 [47.59, 55.92] | **29.97** |
+| Inductive | `ET500_rich_groups` | 29.68 ± 1.05 [23.69, 35.89] | 18.16 | 22.17 ± 0.15 [14.91, 25.01] | 50.97 ± 0.76 [45.88, 54.77] | 29.96 |
+| Inductive | **`RF500_tfidf_u`** | 29.59 ± 0.74 [23.56, 36.24] | 17.96 | 23.34 ± 1.47 [14.42, 26.42] | 49.43 ± 1.02 [44.01, 53.20] | 28.30 |
+| Inductive | `LGB_rich182_u` | 23.45 ± 1.55 [18.14, 29.42] | 10.24 | 21.10 ± 0.96 [12.79, 24.05] | 34.81 ± 2.23 [28.75, 39.86] | 27.00 |
+| Inductive | `XGB_rich182_b64_p05` | 28.19 ± 5.78 [22.84, 33.97] | 14.70 | 22.35 ± 0.86 [14.04, 25.55] | 39.83 ± 2.44 [33.58, 44.71] | 27.77 |
+| Inductive | `MLP_rich182_u` | 24.47 ± 11.50 [20.54, 29.60] | 13.26 | 17.94 ± 2.73 [11.78, 20.92] | 31.84 ± 2.11 [25.46, 37.74] | 20.58 |
+| Inductive | `KNN7_cos_tfidf_u` | 19.91 ± 0.00 [14.45, 26.54] | 7.12 | 16.28 ± 0.00 [8.54, 19.75] | 32.99 ± 0.00 [25.31, 40.57] | 25.36 |
+| Inductive | `DriftBlend_v2_equal` | 24.83 ± 2.13 [19.43, 30.88] | 11.10 | 21.88 ± 0.49 [13.78, 24.69] | 40.01 ± 2.38 [34.28, 44.61] | 28.45 |
+| Inductive | `DriftStack_v2_expcv` | 28.01 ± 6.21 [22.89, 33.58] | 13.51 | 21.55 ± 1.04 [13.98, 24.53] | 38.70 ± 2.57 [32.92, 43.58] | 27.73 |
+| Inductive | `DriftStack_v2_recency_expcv` | 25.83 ± 1.86 [20.25, 32.10] | 12.56 | 22.39 ± 0.71 [14.20, 25.35] | 42.09 ± 2.16 [36.06, 46.74] | 28.87 |
+| Shift (`pooled_batch`) | **`ET500_rich182_RegSLD_pooled`**¹ | **53.51** ± 10.28 [49.47, 56.98] | **26.13** | **24.81** ± 1.08 [17.91, 27.79] | 21.90 ± 1.39 [13.79, 30.05] | 29.33 |
+| Shift (`pooled_batch`) | `DriftStack_v2_RegSLD_pooled` | 52.30 ± 0.18 [42.19, 61.47] | 8.25 | 7.32 ± 1.17 [5.56, 8.18] | 1.95 ± 0.42 [1.41, 2.65] | 29.07 |
+| Shift (`per_window_batch`) | `DriftStack_v2_RegSLD_perwin` | 52.25 ± 4.65 [43.41, 60.33] | 17.57 | 11.72 ± 0.80 [8.96, 12.93] | 5.14 ± 0.37 [2.33, 7.78] | 29.10 |
+| Shift (`pooled_batch`) | `DriftStack_v2_RLLS_pooled` | 27.09 ± 0.53 [21.57, 33.07] | 14.94 | 22.45 ± 0.42 [15.74, 25.39] | 49.12 ± 0.94 [44.35, 53.00] | 28.13 |
+| Shift (`per_window_batch`) | `DriftStack_v2_RLLS_perwin` | 27.38 ± 0.57 [21.86, 33.37] | 15.41 | 21.44 ± 0.44 [14.32, 24.35] | 49.38 ± 1.10 [44.57, 53.19] | 28.17 |
+
+¹ *Refreshed after fixing a cross-model temperature-flattening mismatch (passing raw `ET500_rich182` probabilities instead of `T=1.63–1.93` NLL-scaled probabilities into `reg_sld_em` tuned on `DriftStack`'s `T≈0.865`). See [limitations.md](limitations.md) for the residual `Fjcon` rare-class variance (`q_hat = 0.103 ± 0.042`).*
+
+### Key `v2` Highlights vs. Baselines & Calibration / AUT
+
+- **Track 1 inductive gain:** `ET500_rich182` (`5.88 s/seed`) reaches **`52.25%` `excl_SMSreg`** (`+10.88` pts vs. `ET18` `41.37%`, `+6.65` pts vs. `FastDriftBlend` `45.60%`) and `18.56%` pooled Kappa (`+3.96` pts vs. `ET18`), while `RF500_tfidf_u` (`5.66 s/seed`) leads Track 1 `excl_SMSreg` Macro-F1 (`25.02%`). On in-distribution controls, `DriftStack_v2_expcv` leads `random_70_30` (**`85.51%`**, MF1 `68.10%`) and `dedup_random_70_30` (**`56.29%`**).
+- **Track 2 label-shift trade-off:** `ET500_rich182_RegSLD_pooled` reaches **`53.51%`** pooled accuracy (`+25.44` pts vs. `ET18`, `+23.40` pts vs. `ET500_all172`), `26.13%` Kappa, **`24.81%`** Macro-F1, and `43.92%` equal-span / `53.51%` sample-weighted AUT (Top-3 `70.84%`, Top-5 `87.44%`), while trading off `excl_SMSreg` (`21.90%`). By contrast, `DriftStack_v2_RLLS_pooled` retains `49.12%` `excl_SMSreg` and hits **`90.62%` Top-5** (`86.18%` Top-3 vs. `15.85% / 32.97%` prior).
+- **Calibration & selective prediction (`POOLED_2017_2020`):** `Unbounded_TS_2016` (`T = 8.79 / 9.77`) collapses `tau >= 0.3` coverage to **`0.0%`**, whereas bounded `LS_TempScale_2016` (`T = 2.85 / 3.00`) restores `15.0%` (`66.57%` retained acc on `ET500_raw_172`) and `12.0%` (`70.95%` retained acc on `ET500_rich182`). `TempScale_ExpCV` (`T = 1.87 / 1.75`) cuts pooled ECE from `0.209 -> 0.125` (`ET500_raw_172`) and `0.197 -> 0.148` (`ET500_rich182`). On `DriftStack_v2_expcv` (`Uncalibrated`), `neg_entropy` improves pooled `AURC` over `max_prob` (`0.559` vs. `0.563`; `48.00%` vs. `40.51%` retained accuracy at `tau >= 0.3`).

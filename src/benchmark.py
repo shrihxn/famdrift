@@ -17,7 +17,7 @@ Executes:
 6. Summary PNG figures (300 DPI), RFECV Seed 42 curves, runtime log, and results/README.md.
 
 Usage:
-    python src/benchmark.py [--mode {baseline,extended,fast,all}] [--cache-rfecv | --no-cache-rfecv] [--deterministic-rfecv] [--no-timing-diff] [--selector {mdi_et100,rfecv_u,none}] [--no-gbdt] [--dataset {kronodroid,synthetic}]
+    python src/benchmark.py [--mode {baseline,extended,fast,v2,all}] [--seeds ...] [--fast] [--n-jobs N] [--no-transductive] [--cache-rfecv | --no-cache-rfecv] [--deterministic-rfecv] [--no-timing-diff] [--selector {mdi_et100,rfecv_u,none}] [--no-gbdt] [--dataset {kronodroid,synthetic}]
 """
 
 from __future__ import annotations
@@ -1194,13 +1194,49 @@ def make_figures(metrics_df: pd.DataFrame, decomp_df: pd.DataFrame, curves_df: p
     plt.close(fig)
 
 
+def _parse_seed_tokens(tokens: Sequence[str] | None) -> list[int] | None:
+    if not tokens:
+        return None
+    out: list[int] = []
+    for tok in tokens:
+        for part in str(tok).split(","):
+            part = part.strip()
+            if part:
+                out.append(int(part))
+    return out or None
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the KronoDroid static malware family benchmark.")
     parser.add_argument(
         "--mode",
-        choices=["baseline", "extended", "fast", "all"],
+        choices=["baseline", "extended", "fast", "v2", "all"],
         default="baseline",
         help="Benchmark suite to run (default: baseline).",
+    )
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        default=None,
+        help="Optional seed list for extended/fast/v2 modes (space- or comma-separated).",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        default=False,
+        help="Enable fast mode in --mode extended.",
+    )
+    parser.add_argument(
+        "--n-jobs",
+        type=int,
+        default=-1,
+        help="Parallelism for extended/fast/v2 estimators (default: -1).",
+    )
+    parser.add_argument(
+        "--no-transductive",
+        action="store_true",
+        default=False,
+        help="Skip Track 2 transductive label-shift models in --mode v2.",
     )
     cache_group = parser.add_mutually_exclusive_group()
     cache_group.add_argument(
@@ -1244,11 +1280,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--dataset",
         choices=["kronodroid", "synthetic"],
         default="kronodroid",
-        help="Dataset for --mode fast (default: kronodroid).",
+        help="Dataset for --mode fast or --mode v2 (default: kronodroid).",
     )
     args = parser.parse_args(argv)
-    if args.dataset != "kronodroid" and args.mode != "fast":
-        parser.error("--dataset synthetic is only supported with --mode fast.")
+    if args.dataset != "kronodroid" and args.mode not in ("fast", "v2"):
+        parser.error("--dataset synthetic is only supported with --mode fast or --mode v2.")
     return args
 
 
@@ -1267,6 +1303,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         else bool(args.cache_rfecv)
     )
     resolved_det = True if args.deterministic_rfecv else None
+    seeds = _parse_seed_tokens(args.seeds)
 
     if args.mode in ("baseline", "all"):
         run_baseline(
@@ -1282,7 +1319,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         det_bool = bool(args.deterministic_rfecv) or (
             os.environ.get("FAMDRIFT_DETERMINISTIC_RFECV", "0") == "1"
         )
-        run_extended_benchmark(use_cache=resolved_cache, deterministic=det_bool)
+        run_extended_benchmark(
+            use_cache=resolved_cache,
+            deterministic=det_bool,
+            seeds=seeds,
+            n_jobs=int(args.n_jobs),
+            fast=bool(args.fast),
+        )
     if args.mode in ("fast", "all"):
         try:
             from fast_models import run_fast_benchmark
@@ -1290,9 +1333,24 @@ def main(argv: Sequence[str] | None = None) -> None:
             from src.fast_models import run_fast_benchmark
         run_fast_benchmark(
             dataset=args.dataset,
+            seeds=seeds,
             selector=args.selector,
             include_gbdt=not args.no_gbdt,
             use_cache=resolved_cache,
+            n_jobs=int(args.n_jobs),
+            include_timing=not bool(args.no_timing_diff),
+        )
+    if args.mode == "v2":
+        try:
+            from drift_models_v2 import run_v2_benchmark
+        except ImportError:  # pragma: no cover
+            from src.drift_models_v2 import run_v2_benchmark
+        run_v2_benchmark(
+            dataset=args.dataset,
+            seeds=seeds,
+            include_transductive=not bool(args.no_transductive),
+            use_cache=resolved_cache,
+            n_jobs=int(args.n_jobs),
             include_timing=not bool(args.no_timing_diff),
         )
 

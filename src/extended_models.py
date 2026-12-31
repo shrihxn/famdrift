@@ -27,11 +27,12 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize_scalar
 from scipy.special import logsumexp
+import sklearn
 from sklearn.base import clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold, StratifiedShuffleSplit
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold, StratifiedShuffleSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 import xgboost as xgb
@@ -50,6 +51,7 @@ try:
         add_engineered_features,
         apply_cutoff_filter,
         collapse_exact_xy,
+        collapse_exact_xy_summed,
         compute_inverse_duplicate_weights,
         compute_temporal_recency_weights,
         dedup_rows_with_inverse,
@@ -62,11 +64,14 @@ try:
         CANONICAL_BOOT_OFFSETS,
         N_BOOT,
         aggregate_seed_and_boot_metrics,
+        atomic_save_json,
         bootstrap_from_weights,
         build_date_cluster_boot_weights,
         build_shared_date_cluster_mult,
         get_expanding_temporal_splits,
+        pad_and_normalize_proba,
         point_metrics,
+        remap_fold_labels,
     )
 except ImportError:  # pragma: no cover
     from src.benchmark import (
@@ -82,6 +87,7 @@ except ImportError:  # pragma: no cover
         add_engineered_features,
         apply_cutoff_filter,
         collapse_exact_xy,
+        collapse_exact_xy_summed,
         compute_inverse_duplicate_weights,
         compute_temporal_recency_weights,
         dedup_rows_with_inverse,
@@ -94,11 +100,14 @@ except ImportError:  # pragma: no cover
         CANONICAL_BOOT_OFFSETS,
         N_BOOT,
         aggregate_seed_and_boot_metrics,
+        atomic_save_json,
         bootstrap_from_weights,
         build_date_cluster_boot_weights,
         build_shared_date_cluster_mult,
         get_expanding_temporal_splits,
+        pad_and_normalize_proba,
         point_metrics,
+        remap_fold_labels,
     )
 
 DEFAULT_TAUS: tuple[float, ...] = (0.0, 0.3, 0.5, 0.7, 0.85)
@@ -122,21 +131,8 @@ def _collapse_xy_with_summed_weights(
     y: np.ndarray,
     sample_weight: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Collapse identical (X, y) rows while summing sample_weight per unique pair."""
-    X_c = np.ascontiguousarray(X, dtype=np.float32)
-    y_c = np.asarray(y, dtype=np.int64)
-    w_c = np.asarray(sample_weight, dtype=np.float64)
-    if X_c.shape[0] == 0:
-        return X_c, y_c, w_c
-    key_bytes = np.concatenate(
-        [X_c.view(np.uint8), y_c.view(np.uint8).reshape(-1, 8)],
-        axis=1,
-    )
-    dt = np.dtype((np.void, key_bytes.shape[1]))
-    _, u_idx, u_inv = np.unique(key_bytes.view(dt).ravel(), return_index=True, return_inverse=True)
-    u_inv = u_inv.ravel()
-    w_sum = np.bincount(u_inv, weights=w_c, minlength=u_idx.size).astype(np.float64)
-    return X_c[u_idx], y_c[u_idx], w_sum
+    """Backward-compatible wrapper around data_prep.collapse_exact_xy_summed."""
+    return collapse_exact_xy_summed(X, y, sample_weight)
 
 
 def _select_features_fast_lazy(
@@ -164,55 +160,13 @@ def _select_features_fast_lazy(
     )
 
 
-def remap_fold_labels(
-    y_tr_fold: np.ndarray | Sequence[int],
-    y_val_fold: np.ndarray | Sequence[int] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Map fold training labels to contiguous [0..K-1] and validation labels to [0..K-1] or -1 if unseen.
-
-    Returns (y_tr_mapped, y_val_mapped, trained_classes) where trained_classes holds the sorted
-    original class IDs seen in y_tr_fold.
-    """
-    y_tr_arr = np.asarray(y_tr_fold, dtype=np.int64)
-    trained_classes = np.unique(y_tr_arr).astype(np.int64)
-    y_tr_mapped = np.searchsorted(trained_classes, y_tr_arr).astype(np.int64)
-
-    if y_val_fold is None:
-        return y_tr_mapped, np.empty(0, dtype=np.int64), trained_classes
-
-    y_val_arr = np.asarray(y_val_fold, dtype=np.int64)
-    if y_val_arr.size == 0 or trained_classes.size == 0:
-        return y_tr_mapped, np.full(y_val_arr.shape, -1, dtype=np.int64), trained_classes
-
-    idx = np.searchsorted(trained_classes, y_val_arr)
-    clipped = np.minimum(idx, trained_classes.size - 1)
-    in_trained = (idx < trained_classes.size) & (trained_classes[clipped] == y_val_arr)
-    y_val_mapped = np.where(in_trained, idx, -1).astype(np.int64)
-    return y_tr_mapped, y_val_mapped, trained_classes
-
-
 def pad_proba_to_full_classes(
     probs: np.ndarray,
     trained_classes: np.ndarray | Sequence[int],
     n_classes: int,
 ) -> np.ndarray:
     """Scatter (n_samples, K) fold probabilities into a full (n_samples, n_classes) probability matrix."""
-    probs_arr = np.asarray(probs, dtype=np.float64)
-    if probs_arr.ndim != 2:
-        raise ValueError(f"probs must be 2D (n_samples, K), got shape {probs_arr.shape}")
-    tc = np.asarray(trained_classes, dtype=np.intp)
-    n_cls = int(n_classes)
-    if tc.ndim != 1 or tc.size != probs_arr.shape[1]:
-        raise ValueError(
-            f"trained_classes length ({tc.size}) must match probs columns ({probs_arr.shape[1]})"
-        )
-    if tc.size > 0 and (tc.min() < 0 or tc.max() >= n_cls):
-        raise ValueError(f"trained_classes indices out of range [0, {n_cls - 1}]")
-
-    out = np.zeros((probs_arr.shape[0], n_cls), dtype=np.float64)
-    if tc.size > 0:
-        out[:, tc] = probs_arr
-    return out
+    return pad_and_normalize_proba(probs, trained_classes, n_classes, normalize=False)
 
 
 def _probs_to_log_probs(probs: np.ndarray, eps: float = 1e-12) -> np.ndarray:
@@ -669,6 +623,8 @@ def _tune_model_on_expanding_cv(
     seed: int,
     n_jobs: int,
     fast: bool = False,
+    years_tr: np.ndarray | None = None,
+    weighted: bool = False,
 ) -> dict[str, Any]:
     """Select best candidate config on expanding time-ordered CV by Macro-F1 (tie-break by -NLL)."""
     best_cfg = dict(candidates[0])
@@ -678,11 +634,29 @@ def _tune_model_on_expanding_cv(
     for tr_idx, val_idx in splits:
         if len(tr_idx) == 0 or len(val_idx) == 0:
             continue
-        if fast:
+        if weighted:
+            w_inv = compute_inverse_duplicate_weights(X_tr[tr_idx], mode="vec", power=1.0)
+            if years_tr is not None:
+                w_rec = compute_temporal_recency_weights(
+                    years_tr[tr_idx],
+                    cutoff_year=int(years_tr[tr_idx].max()),
+                    half_life=2.0,
+                    min_weight=0.10,
+                )
+                w_fold_raw = w_inv * w_rec
+                w_fold = w_fold_raw / float(w_fold_raw.mean())
+            else:
+                w_fold = w_inv
+            X_f_u, y_f_u, w_f_u = collapse_exact_xy_summed(X_tr[tr_idx], y_tr[tr_idx], w_fold)
+            fold_data.append((X_f_u, y_f_u, w_f_u, X_tr[val_idx], y_tr[val_idx]))
+        elif fast:
             X_f_u, y_f_u, w_f_u = collapse_exact_xy(X_tr[tr_idx], y_tr[tr_idx], weight_power=1.0)
             fold_data.append((X_f_u, y_f_u, w_f_u, X_tr[val_idx], y_tr[val_idx]))
         else:
             fold_data.append((X_tr[tr_idx], y_tr[tr_idx], None, X_tr[val_idx], y_tr[val_idx]))
+
+    if len(fold_data) == 0:
+        raise ValueError("No non-empty expanding CV folds available for hyperparameter tuning.")
 
     for cfg in candidates:
         fold_mf1: list[float] = []
@@ -746,13 +720,21 @@ def tune_temporal_hyperparams(
     n_jobs: int = -1,
     fast: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Tune RF500, LightGBM, and XGBoost once on <=2016 expanding time-ordered CV."""
+    """Tune RF500, LightGBM, XGBoost, and weighted GBDT configs once on <=2016 expanding CV."""
     splits = get_expanding_temporal_splits(years_tr)
-    if all(len(tr) == 0 or len(va) == 0 for tr, va in splits):
-        # Fallback for synthetic tests with arbitrary years
+    non_empty_splits = [(tr, va) for tr, va in splits if len(tr) > 0 and len(va) > 0]
+    if not non_empty_splits:
+        if len(years_tr) >= 1000:
+            raise ValueError("All expanding temporal CV folds (<=2016) are empty on >=1000-row dataset.")
+        warnings.warn(
+            "All expanding temporal CV folds are empty; falling back to single half-split on small fixture.",
+            RuntimeWarning,
+        )
         n = len(y_tr)
         mid = max(1, n // 2)
         splits = [(np.arange(mid), np.arange(mid, n))]
+    else:
+        splits = non_empty_splits
 
     if fast:
         rf_grid = [
@@ -766,6 +748,16 @@ def tune_temporal_hyperparams(
         xgb_grid = [
             {"n_estimators": 150, "learning_rate": 0.10, "max_depth": 6, "min_child_weight": 1, "colsample_bytree": 0.8, "subsample": 0.8, "max_bin": 64},
             {"n_estimators": 200, "learning_rate": 0.05, "max_depth": 4, "min_child_weight": 5, "colsample_bytree": 0.7, "subsample": 0.8, "max_bin": 64},
+        ]
+        lgb_weighted_grid = [
+            {"n_estimators": 200, "learning_rate": 0.03, "num_leaves": 31, "min_child_samples": 10, "min_child_weight": 1e-6, "colsample_bytree": 0.8, "reg_lambda": 1.0},
+            {"n_estimators": 250, "learning_rate": 0.03, "num_leaves": 15, "min_child_samples": 5, "min_child_weight": 1e-3, "colsample_bytree": 0.7, "reg_lambda": 5.0},
+            {"n_estimators": 200, "learning_rate": 0.03, "num_leaves": 31, "min_child_samples": 20, "min_child_weight": 1.0, "colsample_bytree": 0.8, "reg_lambda": 1.0},
+        ]
+        xgb_weighted_grid = [
+            {"n_estimators": 150, "learning_rate": 0.10, "max_depth": 6, "min_child_weight": 1e-3, "max_delta_step": 1.0, "reg_lambda": 1.0, "colsample_bytree": 0.8, "subsample": 0.8, "max_bin": 64},
+            {"n_estimators": 200, "learning_rate": 0.05, "max_depth": 4, "min_child_weight": 1e-6, "max_delta_step": 1.0, "reg_lambda": 5.0, "colsample_bytree": 0.7, "subsample": 0.8, "max_bin": 64},
+            {"n_estimators": 150, "learning_rate": 0.10, "max_depth": 6, "min_child_weight": 1.0, "max_delta_step": 0.0, "reg_lambda": 1.0, "colsample_bytree": 0.8, "subsample": 0.8, "max_bin": 64},
         ]
     else:
         rf_grid = [
@@ -786,11 +778,29 @@ def tune_temporal_hyperparams(
             {"n_estimators": 250, "learning_rate": 0.05, "max_depth": 4, "min_child_weight": 5, "colsample_bytree": 0.7, "subsample": 0.8},
             {"n_estimators": 200, "learning_rate": 0.05, "max_depth": 8, "min_child_weight": 2, "colsample_bytree": 0.6, "subsample": 0.9},
         ]
+        lgb_weighted_grid = [
+            {"n_estimators": 250, "learning_rate": 0.02, "num_leaves": 31, "min_child_samples": 10, "min_child_weight": 1e-6, "colsample_bytree": 0.8, "reg_lambda": 1.0},
+            {"n_estimators": 300, "learning_rate": 0.03, "num_leaves": 31, "min_child_samples": 5, "min_child_weight": 1e-3, "colsample_bytree": 0.7, "reg_lambda": 5.0},
+            {"n_estimators": 350, "learning_rate": 0.02, "num_leaves": 15, "min_child_samples": 10, "min_child_weight": 1e-3, "colsample_bytree": 0.7, "reg_lambda": 1.0},
+            {"n_estimators": 250, "learning_rate": 0.03, "num_leaves": 63, "min_child_samples": 20, "min_child_weight": 1.0, "colsample_bytree": 0.6, "reg_lambda": 5.0},
+        ]
+        xgb_weighted_grid = [
+            {"n_estimators": 150, "learning_rate": 0.10, "max_depth": 6, "min_child_weight": 1e-3, "max_delta_step": 1.0, "reg_lambda": 1.0, "colsample_bytree": 0.8, "subsample": 0.8},
+            {"n_estimators": 250, "learning_rate": 0.05, "max_depth": 6, "min_child_weight": 1e-6, "max_delta_step": 1.0, "reg_lambda": 5.0, "colsample_bytree": 0.7, "subsample": 0.8},
+            {"n_estimators": 250, "learning_rate": 0.05, "max_depth": 4, "min_child_weight": 1.0, "max_delta_step": 0.0, "reg_lambda": 1.0, "colsample_bytree": 0.7, "subsample": 0.8},
+            {"n_estimators": 200, "learning_rate": 0.05, "max_depth": 8, "min_child_weight": 1e-3, "max_delta_step": 1.0, "reg_lambda": 5.0, "colsample_bytree": 0.6, "subsample": 0.9},
+        ]
 
     return {
         "RF500_tuned": _tune_model_on_expanding_cv("rf", rf_grid, X_tr, y_tr, splits, n_classes, seed, n_jobs, fast=fast),
         "LightGBM_tuned": _tune_model_on_expanding_cv("lgb", lgb_grid, X_tr, y_tr, splits, n_classes, seed, n_jobs, fast=fast),
         "XGBoost_tuned": _tune_model_on_expanding_cv("xgb", xgb_grid, X_tr, y_tr, splits, n_classes, seed, n_jobs, fast=fast),
+        "LightGBM_weighted_tuned": _tune_model_on_expanding_cv(
+            "lgb", lgb_weighted_grid, X_tr, y_tr, splits, n_classes, seed, n_jobs, fast=fast, years_tr=years_tr, weighted=True
+        ),
+        "XGBoost_weighted_tuned": _tune_model_on_expanding_cv(
+            "xgb", xgb_weighted_grid, X_tr, y_tr, splits, n_classes, seed, n_jobs, fast=fast, years_tr=years_tr, weighted=True
+        ),
     }
 
 
@@ -818,6 +828,12 @@ def _tuning_cache_key(
         "n_classes": int(n_classes),
         "seed": int(seed),
         "fast": bool(fast),
+        "versions": {
+            "sklearn": sklearn.__version__,
+            "numpy": np.__version__,
+            "lightgbm": lgb.__version__,
+            "xgboost": xgb.__version__,
+        },
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:32]
 
@@ -853,11 +869,7 @@ def load_or_tune_temporal_hyperparams(
     )
 
     if use_cache:
-        resolved_cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_name(f"{cache_path.stem}.{os.getpid()}.json.tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            json.dump(tuned, fh, indent=2, sort_keys=True)
-        os.replace(tmp_path, cache_path)
+        atomic_save_json(cache_path, tuned)
 
     return tuned
 
@@ -895,19 +907,44 @@ def _calibrate_oof_sigmoid_cv3(
     X_eval: dict[str, np.ndarray],
     n_classes: int,
     seed: int,
+    dedup_cv: bool = True,
 ) -> dict[str, np.ndarray]:
     """Fit 3-fold stratified OOF sigmoid calibration on training data, safe for missing/rare classes."""
     y_tr_map, _, trained_classes = remap_fold_labels(y_tr, None)
-    counts = np.bincount(y_tr_map)
-    min_cnt = int(counts.min()) if counts.size else 0
-    if min_cnt >= 3:
-        cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=int(seed))
-    elif min_cnt >= 2:
-        cv = StratifiedKFold(n_splits=2, shuffle=True, random_state=int(seed))
-    else:
+    if trained_classes.size < 2:
         return _fit_predict_proba_safe(estimator, X_tr, y_tr, X_eval, n_classes)
 
-    cal = CalibratedClassifierCV(estimator=clone(estimator), cv=cv, method="sigmoid")
+    if dedup_cv:
+        _, vec_groups = dedup_rows_with_inverse(X_tr)
+        n_groups = int(vec_groups.max() + 1) if vec_groups.size > 0 else 0
+        eff = min(n_groups, int(trained_classes.size))
+        if eff < 2:
+            return _fit_predict_proba_safe(estimator, X_tr, y_tr, X_eval, n_classes)
+        cv_arg: Any = None
+        for n_splits in ([3, 2] if eff >= 3 else [2]):
+            sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=int(seed))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                splits = list(sgkf.split(X_tr, y_tr_map, groups=vec_groups))
+            if all(
+                len(tr) > 0 and len(va) > 0 and np.unique(y_tr_map[tr]).size >= 2
+                for tr, va in splits
+            ):
+                cv_arg = splits
+                break
+        if cv_arg is None:
+            return _fit_predict_proba_safe(estimator, X_tr, y_tr, X_eval, n_classes)
+    else:
+        counts = np.bincount(y_tr_map)
+        min_cnt = int(counts.min()) if counts.size else 0
+        if min_cnt >= 3:
+            cv_arg = StratifiedKFold(n_splits=3, shuffle=True, random_state=int(seed))
+        elif min_cnt >= 2:
+            cv_arg = StratifiedKFold(n_splits=2, shuffle=True, random_state=int(seed))
+        else:
+            return _fit_predict_proba_safe(estimator, X_tr, y_tr, X_eval, n_classes)
+
+    cal = CalibratedClassifierCV(estimator=clone(estimator), cv=cv_arg, method="sigmoid")
     cal.fit(X_tr, y_tr_map)
     cls_map = trained_classes[np.asarray(cal.classes_, dtype=np.intp)]
     return {
@@ -1044,14 +1081,14 @@ def _evaluate_random_regime(
                 X_base[tr_idx],
                 y_tr,
                 seed=int(seed),
-                method="mdi_et100",
+                method="rfecv_u",
                 use_cache=use_cache,
                 n_jobs=n_jobs,
             )
             X_b_tr, y_b_tr, w_b_tr = collapse_exact_xy(X_base[tr_idx], y_tr, weight_power=1.0)
             X_e_tr, y_e_tr, w_e_tr = collapse_exact_xy(X_eng[tr_idx], y_tr, weight_power=1.0)
             w_vec_raw = compute_inverse_duplicate_weights(X_base[tr_idx], mode="vec", power=1.0)
-            X_v_tr, y_v_tr, w_v_tr = _collapse_xy_with_summed_weights(X_base[tr_idx], y_tr, w_vec_raw)
+            X_v_tr, y_v_tr, w_v_tr = collapse_exact_xy_summed(X_base[tr_idx], y_tr, w_vec_raw)
         else:
             rfecv = fit_rfecv_only(
                 X_base[tr_idx],
@@ -1259,11 +1296,17 @@ def run_extended_benchmark_on_frame(
     if fast:
         X_tr_b_u, y_tr_b_u, w_tr_b_u = collapse_exact_xy(X_tr_base, y_tr, weight_power=1.0)
         X_tr_e_u, y_tr_e_u, w_tr_e_u = collapse_exact_xy(X_tr_eng, y_tr, weight_power=1.0)
-        X_tr_vp05_u, y_tr_vp05_u, w_tr_vp05_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_vec_p05)
-        X_tr_vp10_u, y_tr_vp10_u, w_tr_vp10_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_vec_p10)
-        X_tr_vl05_u, y_tr_vl05_u, w_tr_vl05_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_vl_p05)
-        X_tr_vl10_u, y_tr_vl10_u, w_tr_vl10_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_vl_p10)
-        X_tr_rec_u, y_tr_rec_u, w_tr_rec_u = _collapse_xy_with_summed_weights(X_tr_base, y_tr, w_recency)
+        X_tr_vp05_u, y_tr_vp05_u, w_tr_vp05_u = collapse_exact_xy_summed(X_tr_base, y_tr, w_vec_p05)
+        X_tr_vp10_u, y_tr_vp10_u, w_tr_vp10_u = collapse_exact_xy_summed(X_tr_base, y_tr, w_vec_p10)
+        X_tr_vl05_u, y_tr_vl05_u, w_tr_vl05_u = collapse_exact_xy_summed(X_tr_base, y_tr, w_vl_p05)
+        X_tr_vl10_u, y_tr_vl10_u, w_tr_vl10_u = collapse_exact_xy_summed(X_tr_base, y_tr, w_vl_p10)
+        X_tr_rec_u, y_tr_rec_u, w_tr_rec_u = collapse_exact_xy_summed(X_tr_base, y_tr, w_recency)
+    X_tr_vl00_u, y_tr_vl00_u, _ = collapse_exact_xy(
+        X_tr_base, y_tr, weight_power=0.0, normalize_weights=False
+    )
+
+    lgb_w_cfg = tuned_cfgs.get("LightGBM_weighted_tuned", tuned_cfgs["LightGBM_tuned"])
+    xgb_w_cfg = tuned_cfgs.get("XGBoost_weighted_tuned", tuned_cfgs["XGBoost_tuned"])
 
     # Precompute calibration split (<=2015 -> 2016) with fallback for tiny synthetic fixtures
     le2015_mask = years_tr <= (CUTOFF_YEAR - 1)
@@ -1276,16 +1319,43 @@ def run_extended_benchmark_on_frame(
         cal_val_idx = np.flatnonzero(y2016_mask)
 
     expanding_splits = get_expanding_temporal_splits(years_tr)
-    has_valid_exp = all(len(tr) > 0 and len(va) > 0 for tr, va in expanding_splits)
-    if not has_valid_exp:
+    non_empty_exp = [(tr, va) for tr, va in expanding_splits if len(tr) > 0 and len(va) > 0]
+    if not non_empty_exp:
+        if len(years_tr) >= 1000:
+            raise ValueError("All expanding temporal CV folds (<=2016) are empty on >=1000-row dataset.")
+        warnings.warn(
+            "All expanding temporal CV folds are empty; falling back to half-split on small fixture.",
+            RuntimeWarning,
+        )
         n_t = len(y_tr)
-        expanding_splits = [(np.arange(max(1, n_t // 2)), np.arange(max(1, n_t // 2), n_t))]
+        mid_t = max(1, n_t // 2)
+        expanding_splits = [(np.arange(mid_t), np.arange(mid_t, n_t))]
+    elif len(non_empty_exp) < len(expanding_splits):
+        if len(years_tr) >= 1000:
+            raise ValueError("One or more expanding temporal CV folds (<=2016) are empty on >=1000-row dataset.")
+        warnings.warn(
+            "Some expanding temporal CV folds are empty; using non-empty folds or half-split fallback.",
+            RuntimeWarning,
+        )
+        if len(non_empty_exp) >= 2:
+            expanding_splits = non_empty_exp
+        else:
+            n_t = len(y_tr)
+            mid_t = max(1, n_t // 2)
+            expanding_splits = [(np.arange(mid_t), np.arange(mid_t, n_t))]
 
     # Seen/colliding vs unseen-vector mask on base 172 features
     tr_keys_set = set(row_bytes_keys(X_tr_base))
     te_keys = row_bytes_keys(X_te_base)
     is_colliding_te = np.array([k in tr_keys_set for k in te_keys], dtype=bool)
 
+    to_model_names = [
+        "ET500_to_rfecv_acc_et200",
+        "ET500_to_rfecv_f1_et200",
+        "ET500_to_rfecv_bacc_et200",
+        "ET500_to_rfecv_acc_rf100",
+        "ET500_to_rfecv_f1_rf100",
+    ]
     temporal_model_names = [
         "ET500_all172",
         "ET500_rfecv",
@@ -1298,11 +1368,7 @@ def run_extended_benchmark_on_frame(
         "ET500_reg_eng177",
         "LightGBM_tuned_eng177",
         "XGBoost_tuned_eng177",
-        "ET500_to_rfecv_acc_et200",
-        "ET500_to_rfecv_f1_et200",
-        "ET500_to_rfecv_bacc_et200",
-        "ET500_to_rfecv_acc_rf100",
-        "ET500_to_rfecv_f1_rf100",
+        *([] if fast else to_model_names),
         "ET500_invdup_vec_p05",
         "ET500_invdup_vec_p10",
         "ET500_invdup_veclbl_p05",
@@ -1329,14 +1395,17 @@ def run_extended_benchmark_on_frame(
     probs_cal_ts2016: dict[str, list[np.ndarray]] = {m: [] for m in cal_models}
     probs_cal_oof3: dict[str, list[np.ndarray]] = {m: [] for m in cal_models}
     temps_2016: dict[str, list[float]] = {m: [] for m in cal_models}
-    rfecv_counts: dict[str, list[int]] = {
-        "ET500_rfecv": [],
-        "ET500_to_rfecv_acc_et200": [],
-        "ET500_to_rfecv_f1_et200": [],
-        "ET500_to_rfecv_bacc_et200": [],
-        "ET500_to_rfecv_acc_rf100": [],
-        "ET500_to_rfecv_f1_rf100": [],
-    }
+    rfecv_counts: dict[str, list[int]] = {"ET500_rfecv": []}
+    if not fast:
+        for mname in to_model_names:
+            rfecv_counts[mname] = []
+
+    if fast:
+        warnings.warn(
+            "Skipping time-ordered RFECV ablations (ET500_to_rfecv_*) under fast=True rather than aliasing onto mdi_et100.",
+            RuntimeWarning,
+        )
+        _log_stage("temporal_fast_skip", t0, "skipping ET500_to_rfecv_* under fast=True")
 
     _log_stage("temporal", t0, f"seeds={seed_list}, fast={fast}")
     for seed in seed_list:
@@ -1350,19 +1419,16 @@ def run_extended_benchmark_on_frame(
         to_masks: dict[str, np.ndarray] = {}
 
         if fast:
-            # One cached MDI ET100 selector replaces the 6 redundant RFECV runs per seed.
+            # Collapsed RFECV (rfecv_u, cached) for ET500_rfecv; skip time-ordered RFECV ablations explicitly.
             sel_rand = _select_features_fast_lazy(
                 X_tr_base,
                 y_tr,
                 seed=seed,
-                method="mdi_et100",
+                method="rfecv_u",
                 use_cache=use_cache,
                 n_jobs=n_jobs,
             )
             rfecv_counts["ET500_rfecv"].append(int(sel_rand.sum()))
-            for mname, _, _ in to_specs:
-                to_masks[mname] = sel_rand
-                rfecv_counts[mname].append(int(sel_rand.sum()))
         else:
             # Baseline random-CV RFECV (shared cache with benchmark.py)
             rfecv_rand = fit_rfecv_only(
@@ -1412,18 +1478,13 @@ def run_extended_benchmark_on_frame(
                 ("ET500_invdup_veclbl_p05", ExtraTreesClassifier(n_estimators=500, random_state=seed, n_jobs=n_jobs), X_tr_vl05_u, y_tr_vl05_u, X_te_base, w_tr_vl05_u, X_tr_base),
                 ("ET500_invdup_veclbl_p10", ExtraTreesClassifier(n_estimators=500, random_state=seed, n_jobs=n_jobs), X_tr_vl10_u, y_tr_vl10_u, X_te_base, w_tr_vl10_u, X_tr_base),
                 ("ET500_recency", ExtraTreesClassifier(n_estimators=500, random_state=seed, n_jobs=n_jobs), X_tr_rec_u, y_tr_rec_u, X_te_base, w_tr_rec_u, X_tr_base),
-                ("LightGBM_invdup_vec_p10", _make_estimator("lgb", tuned_cfgs["LightGBM_tuned"], seed=seed, n_jobs=n_jobs, fast=True), X_tr_vp10_u, y_tr_vp10_u, X_te_base, w_tr_vp10_u, X_tr_base),
-                ("LightGBM_invdup_veclbl_p10", _make_estimator("lgb", tuned_cfgs["LightGBM_tuned"], seed=seed, n_jobs=n_jobs, fast=True), X_tr_vl10_u, y_tr_vl10_u, X_te_base, w_tr_vl10_u, X_tr_base),
-                ("LightGBM_recency", _make_estimator("lgb", tuned_cfgs["LightGBM_tuned"], seed=seed, n_jobs=n_jobs, fast=True), X_tr_rec_u, y_tr_rec_u, X_te_base, w_tr_rec_u, X_tr_base),
-                ("XGBoost_invdup_vec_p10", _make_estimator("xgb", tuned_cfgs["XGBoost_tuned"], seed=seed, n_jobs=n_jobs, fast=True), X_tr_vp10_u, y_tr_vp10_u, X_te_base, w_tr_vp10_u, X_tr_base),
-                ("XGBoost_invdup_veclbl_p10", _make_estimator("xgb", tuned_cfgs["XGBoost_tuned"], seed=seed, n_jobs=n_jobs, fast=True), X_tr_vl10_u, y_tr_vl10_u, X_te_base, w_tr_vl10_u, X_tr_base),
-                ("XGBoost_recency", _make_estimator("xgb", tuned_cfgs["XGBoost_tuned"], seed=seed, n_jobs=n_jobs, fast=True), X_tr_rec_u, y_tr_rec_u, X_te_base, w_tr_rec_u, X_tr_base),
+                ("LightGBM_invdup_vec_p10", _make_estimator("lgb", lgb_w_cfg, seed=seed, n_jobs=n_jobs, fast=True), X_tr_vp10_u, y_tr_vp10_u, X_te_base, w_tr_vp10_u, X_tr_base),
+                ("LightGBM_invdup_veclbl_p10", _make_estimator("lgb", lgb_w_cfg, seed=seed, n_jobs=n_jobs, fast=True), X_tr_vl00_u, y_tr_vl00_u, X_te_base, None, X_tr_base),
+                ("LightGBM_recency", _make_estimator("lgb", lgb_w_cfg, seed=seed, n_jobs=n_jobs, fast=True), X_tr_rec_u, y_tr_rec_u, X_te_base, w_tr_rec_u, X_tr_base),
+                ("XGBoost_invdup_vec_p10", _make_estimator("xgb", xgb_w_cfg, seed=seed, n_jobs=n_jobs, fast=True), X_tr_vp10_u, y_tr_vp10_u, X_te_base, w_tr_vp10_u, X_tr_base),
+                ("XGBoost_invdup_veclbl_p10", _make_estimator("xgb", xgb_w_cfg, seed=seed, n_jobs=n_jobs, fast=True), X_tr_vl10_u, y_tr_vl10_u, X_te_base, w_tr_vl10_u, X_tr_base),
+                ("XGBoost_recency", _make_estimator("xgb", xgb_w_cfg, seed=seed, n_jobs=n_jobs, fast=True), X_tr_rec_u, y_tr_rec_u, X_te_base, w_tr_rec_u, X_tr_base),
             ]
-            for mname, _, _ in to_specs:
-                sel_m = to_masks[mname]
-                core_specs.append(
-                    (mname, ExtraTreesClassifier(n_estimators=500, random_state=seed, n_jobs=n_jobs), X_tr_b_u[:, sel_m], y_tr_b_u, X_te_base[:, sel_m], w_tr_b_u, X_tr_base[:, sel_m])
-                )
         else:
             core_specs = [
                 ("ET500_all172", ExtraTreesClassifier(n_estimators=500, random_state=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, None, X_tr_base),
@@ -1441,12 +1502,12 @@ def run_extended_benchmark_on_frame(
                 ("ET500_invdup_veclbl_p05", ExtraTreesClassifier(n_estimators=500, random_state=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_vl_p05, X_tr_base),
                 ("ET500_invdup_veclbl_p10", ExtraTreesClassifier(n_estimators=500, random_state=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_vl_p10, X_tr_base),
                 ("ET500_recency", ExtraTreesClassifier(n_estimators=500, random_state=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_recency, X_tr_base),
-                ("LightGBM_invdup_vec_p10", _make_estimator("lgb", tuned_cfgs["LightGBM_tuned"], seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_vec_p10, X_tr_base),
-                ("LightGBM_invdup_veclbl_p10", _make_estimator("lgb", tuned_cfgs["LightGBM_tuned"], seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_vl_p10, X_tr_base),
-                ("LightGBM_recency", _make_estimator("lgb", tuned_cfgs["LightGBM_tuned"], seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_recency, X_tr_base),
-                ("XGBoost_invdup_vec_p10", _make_estimator("xgb", tuned_cfgs["XGBoost_tuned"], seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_vec_p10, X_tr_base),
-                ("XGBoost_invdup_veclbl_p10", _make_estimator("xgb", tuned_cfgs["XGBoost_tuned"], seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_vl_p10, X_tr_base),
-                ("XGBoost_recency", _make_estimator("xgb", tuned_cfgs["XGBoost_tuned"], seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_recency, X_tr_base),
+                ("LightGBM_invdup_vec_p10", _make_estimator("lgb", lgb_w_cfg, seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_vec_p10, X_tr_base),
+                ("LightGBM_invdup_veclbl_p10", _make_estimator("lgb", lgb_w_cfg, seed=seed, n_jobs=n_jobs), X_tr_vl00_u, y_tr_vl00_u, X_te_base, None, X_tr_base),
+                ("LightGBM_recency", _make_estimator("lgb", lgb_w_cfg, seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_recency, X_tr_base),
+                ("XGBoost_invdup_vec_p10", _make_estimator("xgb", xgb_w_cfg, seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_vec_p10, X_tr_base),
+                ("XGBoost_invdup_veclbl_p10", _make_estimator("xgb", xgb_w_cfg, seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_vl_p10, X_tr_base),
+                ("XGBoost_recency", _make_estimator("xgb", xgb_w_cfg, seed=seed, n_jobs=n_jobs), X_tr_base, y_tr, X_te_base, w_recency, X_tr_base),
             ]
             for mname, _, _ in to_specs:
                 sel_m = to_masks[mname]
@@ -1520,7 +1581,7 @@ def run_extended_benchmark_on_frame(
     metrics_rows.extend(
         _evaluate_random_regime(
             "random_70_30",
-            "all_67_families",
+            f"all_{n_classes}_families",
             df_work,
             base_feature_cols,
             eng_feature_cols,
@@ -1579,7 +1640,7 @@ def run_extended_benchmark_on_frame(
         for seed in seed_list:
             if fast:
                 sel_dd = _select_features_fast_lazy(
-                    X_tr_dd_b, y_tr_dd, seed=seed, method="mdi_et100", use_cache=use_cache, n_jobs=n_jobs
+                    X_tr_dd_b, y_tr_dd, seed=seed, method="rfecv_u", use_cache=use_cache, n_jobs=n_jobs
                 )
             else:
                 r_dd = fit_rfecv_only(X_tr_dd_b, y_tr_dd, seed=seed, use_cache=use_cache, deterministic=deterministic)
@@ -1671,7 +1732,7 @@ def run_extended_benchmark_on_frame(
             if fast:
                 X_ng_b_fit, y_ng_b_fit, w_ng_b_fit = collapse_exact_xy(X_tr_ng_b, y_tr_ng, weight_power=1.0)
                 X_ng_e_fit, y_ng_e_fit, w_ng_e_fit = collapse_exact_xy(X_tr_ng_e, y_tr_ng, weight_power=1.0)
-                X_ng_v_fit, y_ng_v_fit, w_ng_v_fit = _collapse_xy_with_summed_weights(X_tr_ng_b, y_tr_ng, w_ng_vec_raw)
+                X_ng_v_fit, y_ng_v_fit, w_ng_v_fit = collapse_exact_xy_summed(X_tr_ng_b, y_tr_ng, w_ng_vec_raw)
             else:
                 X_ng_b_fit, y_ng_b_fit, w_ng_b_fit = X_tr_ng_b, y_tr_ng, None
                 X_ng_e_fit, y_ng_e_fit, w_ng_e_fit = X_tr_ng_e, y_tr_ng, None
@@ -1679,7 +1740,7 @@ def run_extended_benchmark_on_frame(
             for seed in seed_list:
                 if fast:
                     sel_ng = _select_features_fast_lazy(
-                        X_tr_ng_b, y_tr_ng, seed=seed, method="mdi_et100", use_cache=use_cache, n_jobs=n_jobs
+                        X_tr_ng_b, y_tr_ng, seed=seed, method="rfecv_u", use_cache=use_cache, n_jobs=n_jobs
                     )
                 else:
                     r_ng = fit_rfecv_only(X_tr_ng_b, y_tr_ng, seed=seed, use_cache=use_cache, deterministic=deterministic)

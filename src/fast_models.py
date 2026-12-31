@@ -23,7 +23,6 @@ import argparse
 from collections.abc import Sequence
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -32,6 +31,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from sklearn.feature_selection import RFECV
 from sklearn.model_selection import StratifiedKFold, StratifiedShuffleSplit
@@ -47,15 +47,19 @@ try:
         fit_transform_tfidf_permissions,
         load_clean_base,
         make_dedup_dataset,
+        row_bytes_keys,
     )
     from eval_utils import (
         BOOT_SEED,
         CANONICAL_BOOT_OFFSETS,
         aggregate_seed_and_boot_metrics,
+        atomic_save_npz,
         bootstrap_from_weights,
         build_date_cluster_boot_weights,
         build_shared_date_cluster_mult,
+        pad_and_normalize_proba,
         point_metrics,
+        remap_fold_labels,
     )
 except ImportError:  # pragma: no cover
     from src.data_prep import (
@@ -67,15 +71,19 @@ except ImportError:  # pragma: no cover
         fit_transform_tfidf_permissions,
         load_clean_base,
         make_dedup_dataset,
+        row_bytes_keys,
     )
     from src.eval_utils import (
         BOOT_SEED,
         CANONICAL_BOOT_OFFSETS,
         aggregate_seed_and_boot_metrics,
+        atomic_save_npz,
         bootstrap_from_weights,
         build_date_cluster_boot_weights,
         build_shared_date_cluster_mult,
+        pad_and_normalize_proba,
         point_metrics,
+        remap_fold_labels,
     )
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -156,9 +164,7 @@ def _round_or_nan(val: float, digits: int = 4) -> float:
 
 def _remap_labels(y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Map labels to contiguous [0..K-1] and return (y_mapped, trained_classes)."""
-    y_arr = np.asarray(y, dtype=np.int64)
-    trained_classes = np.unique(y_arr).astype(np.int64)
-    y_mapped = np.searchsorted(trained_classes, y_arr).astype(np.int64)
+    y_mapped, _, trained_classes = remap_fold_labels(y, None)
     return y_mapped, trained_classes
 
 
@@ -169,33 +175,13 @@ def _pad_and_normalize_proba(
     fallback_prior: np.ndarray | None = None,
 ) -> np.ndarray:
     """Scatter (N, K) probabilities into (N, n_classes) float64 and guard NaN/Inf/zero-sum rows."""
-    probs_arr = np.asarray(probs, dtype=np.float64)
-    n_rows = probs_arr.shape[0]
-    n_cls = int(n_classes)
-    if n_rows == 0:
-        return np.empty((0, n_cls), dtype=np.float64)
-
-    out = np.zeros((n_rows, n_cls), dtype=np.float64)
-    if trained_classes.size > 0:
-        out[:, trained_classes] = probs_arr
-
-    row_sums = out.sum(axis=1)
-    bad = (~np.all(np.isfinite(out), axis=1)) | (~np.isfinite(row_sums)) | (row_sums <= 0.0)
-    if np.any(bad):
-        if fallback_prior is not None and fallback_prior.shape == (n_cls,) and fallback_prior.sum() > 0:
-            fill = fallback_prior / float(fallback_prior.sum())
-        else:
-            fill = np.zeros(n_cls, dtype=np.float64)
-            if trained_classes.size > 0:
-                fill[trained_classes] = 1.0 / float(trained_classes.size)
-            else:
-                fill[:] = 1.0 / float(n_cls)
-        out[bad] = fill
-
-    good = ~bad
-    if np.any(good):
-        out[good] = out[good] / row_sums[good, None]
-    return out
+    return pad_and_normalize_proba(
+        probs,
+        trained_classes,
+        n_classes,
+        fallback_prior=fallback_prior,
+        normalize=True,
+    )
 
 
 def _class_prior(y: np.ndarray, n_classes: int, weights: np.ndarray | None = None) -> np.ndarray:
@@ -268,6 +254,10 @@ def _selection_cache_path(
         "threshold": str(threshold),
         "weight_power": float(weight_power),
         "sample_weight": sw_sig,
+        "versions": {
+            "sklearn": sklearn.__version__,
+            "numpy": np.__version__,
+        },
     }
     key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:32]
     return CACHE_DIR / f"fast_sel_{key}.npz"
@@ -354,10 +344,7 @@ def select_features_fast(
             )
 
     if use_cache:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_name(f"{cache_path.stem}.{os.getpid()}.tmp.npz")
-        np.savez_compressed(tmp_path, support_=np.asarray(mask, dtype=bool))
-        os.replace(tmp_path, cache_path)
+        atomic_save_npz(cache_path, support_=np.asarray(mask, dtype=bool))
 
     return mask
 
@@ -463,7 +450,7 @@ def _row_byte_keys_f32(X: np.ndarray) -> list[bytes]:
     X_c = np.ascontiguousarray(X, dtype=np.float32)
     if X_c.ndim != 2:
         raise ValueError(f"Expected 2D feature array, got shape {X_c.shape}")
-    return [row.tobytes() for row in X_c]
+    return row_bytes_keys(X_c)
 
 
 def predict_with_exact_backoff(
@@ -526,10 +513,15 @@ def _fit_predict_fast_suite_for_seed(
     n_jobs: int,
 ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, float]]]:
     """Fit all FastDrift models for one (split, seed) and return pooled test probabilities + timings."""
-    X_u_p1, y_u_p1, w_p1 = collapse_exact_xy(X_tr, y_tr, weight_power=1.0, normalize_weights=False)
-    X_u_p05, y_u_p05, w_p05 = collapse_exact_xy(X_tr, y_tr, weight_power=0.5, normalize_weights=True)
+    X_u, y_u, counts = collapse_exact_xy(X_tr, y_tr, weight_power=1.0, normalize_weights=False)
+    w_p1 = counts
+    if counts.size > 0:
+        w_p05_raw = np.power(counts, 0.5)
+        w_p05 = w_p05_raw / float(w_p05_raw.mean())
+    else:
+        w_p05 = np.empty(0, dtype=np.float64)
     X_te_u, te_inv = dedup_rows_with_inverse(X_te)
-    raw_prior = _class_prior(y_u_p1, n_classes, weights=w_p1)
+    raw_prior = _class_prior(y_u, n_classes, weights=w_p1)
 
     t_sel = time.perf_counter()
     sel_mask = select_features_fast(
@@ -545,7 +537,7 @@ def _fit_predict_fast_suite_for_seed(
     def _rec(name: str, fit_s: float, pred_s: float, s_sec: float = 0.0, n_feat: int | None = None) -> None:
         timings[name] = {
             "n_train_raw": float(X_tr.shape[0]),
-            "n_train_collapsed": float(X_u_p1.shape[0]),
+            "n_train_collapsed": float(X_u.shape[0]),
             "n_test_raw": float(X_te.shape[0]),
             "n_test_unique": float(X_te_u.shape[0]),
             "n_features_selected": float(X_tr.shape[1] if n_feat is None else n_feat),
@@ -558,7 +550,7 @@ def _fit_predict_fast_suite_for_seed(
     # 1. ET200_u_exact_172 (exact parity reference to raw fit)
     p, f_s, pr_s = _fit_and_predict_classifier(
         ExtraTreesClassifier(n_estimators=200, random_state=int(seed), n_jobs=n_jobs),
-        X_u_p1, y_u_p1, X_te_u, te_inv, n_classes,
+        X_u, y_u, X_te_u, te_inv, n_classes,
         sample_weight=w_p1, fallback_prior=raw_prior,
     )
     probs_by_model["ET200_u_exact_172"] = p
@@ -567,7 +559,7 @@ def _fit_predict_fast_suite_for_seed(
     # 2. ET200_u_p05_sel_mdi (primary speed + accuracy win)
     p, f_s, pr_s = _fit_and_predict_classifier(
         ExtraTreesClassifier(n_estimators=200, random_state=int(seed), n_jobs=n_jobs),
-        X_u_p05[:, sel_mask], y_u_p05, X_te_u[:, sel_mask], te_inv, n_classes,
+        X_u[:, sel_mask], y_u, X_te_u[:, sel_mask], te_inv, n_classes,
         sample_weight=w_p05, fallback_prior=raw_prior,
     )
     probs_by_model["ET200_u_p05_sel_mdi"] = p
@@ -576,15 +568,13 @@ def _fit_predict_fast_suite_for_seed(
     # Train-only TF-IDF transform computed once on collapsed train rows and unique test rows.
     n_num = min(N_NUMERIC, X_tr.shape[1])
     t_tf = time.perf_counter()
-    X_u_p1_tf, [X_te_u_tf] = fit_transform_tfidf_permissions(X_u_p1, [X_te_u], n_numeric=n_num)
-    # X_u_p05 shares the exact same unique rows and sorted key order as X_u_p1.
-    X_u_p05_tf = X_u_p1_tf
+    X_u_tf, [X_te_u_tf] = fit_transform_tfidf_permissions(X_u, [X_te_u], n_numeric=n_num)
     tf_sec = time.perf_counter() - t_tf
 
     # 3. ET200_u_tfidf (best excl_SMSreg)
     p, f_s, pr_s = _fit_and_predict_classifier(
         ExtraTreesClassifier(n_estimators=200, random_state=int(seed), n_jobs=n_jobs),
-        X_u_p1_tf, y_u_p1, X_te_u_tf, te_inv, n_classes,
+        X_u_tf, y_u, X_te_u_tf, te_inv, n_classes,
         sample_weight=w_p1, fallback_prior=raw_prior,
     )
     probs_by_model["ET200_u_tfidf"] = p
@@ -593,7 +583,7 @@ def _fit_predict_fast_suite_for_seed(
     # 4. RF200_u_p05_tfidf
     p, f_s, pr_s = _fit_and_predict_classifier(
         RandomForestClassifier(n_estimators=200, random_state=int(seed), n_jobs=n_jobs),
-        X_u_p05_tf, y_u_p05, X_te_u_tf, te_inv, n_classes,
+        X_u_tf, y_u, X_te_u_tf, te_inv, n_classes,
         sample_weight=w_p05, fallback_prior=raw_prior,
     )
     probs_by_model["RF200_u_p05_tfidf"] = p
@@ -601,7 +591,7 @@ def _fit_predict_fast_suite_for_seed(
 
     # 5. KNN5_cos_perms_u (non-tree cosine similarity on binary permission columns)
     p, f_s, pr_s = _fit_and_predict_knn_cosine(
-        X_u_p1[:, n_num:], y_u_p1, X_te_u[:, n_num:], te_inv, n_classes,
+        X_u[:, n_num:], y_u, X_te_u[:, n_num:], te_inv, n_classes,
         n_jobs=n_jobs, fallback_prior=raw_prior,
     )
     probs_by_model["KNN5_cos_perms_u"] = p
@@ -621,7 +611,7 @@ def _fit_predict_fast_suite_for_seed(
             eval_metric="mlogloss",
         )
         p, f_s, pr_s = _fit_and_predict_classifier(
-            xgb_clf, X_u_p1, y_u_p1, X_te_u, te_inv, n_classes,
+            xgb_clf, X_u, y_u, X_te_u, te_inv, n_classes,
             sample_weight=w_p1, fallback_prior=raw_prior,
         )
         probs_by_model[XGB_MODEL_NAME] = p

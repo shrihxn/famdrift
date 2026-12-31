@@ -8,7 +8,9 @@ from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 import argparse
+import re
 import time
+from typing import Any
 import zipfile
 import numpy as np
 import pandas as pd
@@ -46,6 +48,186 @@ ENGINEERED_RATIO_COLS = [
     "service_activity_ratio",
     "receiver_intent_ratio",
 ]
+
+CANONICAL_PERM_COLS_166: tuple[str, ...] = (
+    "ACCEPT_HANDOVER",
+    "ACCESS_BACKGROUND_LOCATION",
+    "ACCESS_CHECKIN_PROPERTIES",
+    "ACCESS_COARSE_LOCATION",
+    "ACCESS_FINE_LOCATION",
+    "ACCESS_LOCATION_EXTRA_COMMANDS",
+    "ACCESS_MEDIA_LOCATION",
+    "ACCESS_NETWORK_STATE",
+    "ACCESS_NOTIFICATION_POLICY",
+    "ACCESS_WIFI_STATE",
+    "ACCOUNT_MANAGER",
+    "ACTIVITY_RECOGNITION",
+    "ADD_VOICEMAIL",
+    "ANSWER_PHONE_CALLS",
+    "BATTERY_STATS",
+    "BIND_ACCESSIBILITY_SERVICE",
+    "BIND_APPWIDGET",
+    "BIND_AUTOFILL_SERVICE",
+    "BIND_CALL_REDIRECTION_SERVICE",
+    "BIND_CARRIER_MESSAGING_CLIENT_SERVICE",
+    "BIND_CARRIER_MESSAGING_SERVICE",
+    "BIND_CARRIER_SERVICES",
+    "BIND_CHOOSER_TARGET_SERVICE",
+    "BIND_CONDITION_PROVIDER_SERVICE",
+    "BIND_CONTROLS",
+    "BIND_DEVICE_ADMIN",
+    "BIND_DREAM_SERVICE",
+    "BIND_INCALL_SERVICE",
+    "BIND_INPUT_METHOD",
+    "BIND_MIDI_DEVICE_SERVICE",
+    "BIND_NFC_SERVICE",
+    "BIND_NOTIFICATION_LISTENER_SERVICE",
+    "BIND_PRINT_SERVICE",
+    "BIND_QUICK_ACCESS_WALLET_SERVICE",
+    "BIND_QUICK_SETTINGS_TILE",
+    "BIND_REMOTEVIEWS",
+    "BIND_SCREENING_SERVICE",
+    "BIND_TELECOM_CONNECTION_SERVICE",
+    "BIND_TEXT_SERVICE",
+    "BIND_TV_INPUT",
+    "BIND_VISUAL_VOICEMAIL_SERVICE",
+    "BIND_VOICE_INTERACTION",
+    "BIND_VPN_SERVICE",
+    "BIND_VR_LISTENER_SERVICE",
+    "BIND_WALLPAPER",
+    "BLUETOOTH",
+    "BLUETOOTH_ADMIN",
+    "BLUETOOTH_PRIVILEGED",
+    "BODY_SENSORS",
+    "BROADCAST_PACKAGE_REMOVED",
+    "BROADCAST_SMS",
+    "BROADCAST_STICKY",
+    "BROADCAST_WAP_PUSH",
+    "CALL_COMPANION_APP",
+    "CALL_PHONE",
+    "CALL_PRIVILEGED",
+    "CAMERA",
+    "CAPTURE_AUDIO_OUTPUT",
+    "CHANGE_COMPONENT_ENABLED_STATE",
+    "CHANGE_CONFIGURATION",
+    "CHANGE_NETWORK_STATE",
+    "CHANGE_WIFI_MULTICAST_STATE",
+    "CHANGE_WIFI_STATE",
+    "CLEAR_APP_CACHE",
+    "CONTROL_LOCATION_UPDATES",
+    "DELETE_CACHE_FILES",
+    "DELETE_PACKAGES",
+    "DIAGNOSTIC",
+    "DISABLE_KEYGUARD",
+    "DUMP",
+    "EXPAND_STATUS_BAR",
+    "FACTORY_TEST",
+    "FOREGROUND_SERVICE",
+    "GET_ACCOUNTS",
+    "GET_ACCOUNTS_PRIVILEGED",
+    "GET_PACKAGE_SIZE",
+    "GET_TASKS",
+    "GLOBAL_SEARCH",
+    "INSTALL_LOCATION_PROVIDER",
+    "INSTALL_PACKAGES",
+    "INSTALL_SHORTCUT",
+    "INSTANT_APP_FOREGROUND_SERVICE",
+    "INTERACT_ACROSS_PROFILES",
+    "INTERNET",
+    "KILL_BACKGROUND_PROCESSES",
+    "LOADER_USAGE_STATS",
+    "LOCATION_HARDWARE",
+    "MANAGE_DOCUMENTS",
+    "MANAGE_EXTERNAL_STORAGE",
+    "MANAGE_OWN_CALLS",
+    "MASTER_CLEAR",
+    "MEDIA_CONTENT_CONTROL",
+    "MODIFY_AUDIO_SETTINGS",
+    "MODIFY_PHONE_STATE",
+    "MOUNT_FORMAT_FILESYSTEMS",
+    "MOUNT_UNMOUNT_FILESYSTEMS",
+    "NFC",
+    "NFC_PREFERRED_PAYMENT_INFO",
+    "NFC_TRANSACTION_EVENT",
+    "PACKAGE_USAGE_STATS",
+    "PERSISTENT_ACTIVITY",
+    "PROCESS_OUTGOING_CALLS",
+    "QUERY_ALL_PACKAGES",
+    "READ_CALENDAR",
+    "READ_CALL_LOG",
+    "READ_CONTACTS",
+    "READ_EXTERNAL_STORAGE",
+    "READ_INPUT_STATE",
+    "READ_LOGS",
+    "READ_PHONE_NUMBERS",
+    "READ_PHONE_STATE",
+    "READ_PRECISE_PHONE_STATE",
+    "READ_SMS",
+    "READ_SYNC_SETTINGS",
+    "READ_SYNC_STATS",
+    "READ_VOICEMAIL",
+    "REBOOT",
+    "RECEIVE_BOOT_COMPLETED",
+    "RECEIVE_MMS",
+    "RECEIVE_SMS",
+    "RECEIVE_WAP_PUSH",
+    "RECORD_AUDIO",
+    "REORDER_TASKS",
+    "REQUEST_COMPANION_RUN_IN_BACKGROUND",
+    "REQUEST_COMPANION_USE_DATA_IN_BACKGROUND",
+    "REQUEST_DELETE_PACKAGES",
+    "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+    "REQUEST_INSTALL_PACKAGES",
+    "REQUEST_PASSWORD_COMPLEXITY",
+    "RESTART_PACKAGES",
+    "SEND_RESPOND_VIA_MESSAGE",
+    "SEND_SMS",
+    "SET_ALARM",
+    "SET_ALWAYS_FINISH",
+    "SET_ANIMATION_SCALE",
+    "SET_DEBUG_APP",
+    "SET_PREFERRED_APPLICATIONS",
+    "SET_PROCESS_LIMIT",
+    "SET_TIME",
+    "SET_TIME_ZONE",
+    "SET_WALLPAPER",
+    "SET_WALLPAPER_HINTS",
+    "SIGNAL_PERSISTENT_PROCESSES",
+    "SMS_FINANCIAL_TRANSACTIONS",
+    "START_VIEW_PERMISSION_USAGE",
+    "STATUS_BAR",
+    "SYSTEM_ALERT_WINDOW",
+    "TRANSMIT_IR",
+    "UNINSTALL_SHORTCUT",
+    "UPDATE_DEVICE_STATS",
+    "USE_BIOMETRIC",
+    "USE_FINGERPRINT",
+    "USE_FULL_SCREEN_INTENT",
+    "USE_SIP",
+    "VIBRATE",
+    "WAKE_LOCK",
+    "WRITE_APN_SETTINGS",
+    "WRITE_CALENDAR",
+    "WRITE_CALL_LOG",
+    "WRITE_CONTACTS",
+    "WRITE_EXTERNAL_STORAGE",
+    "WRITE_GSERVICES",
+    "WRITE_SECURE_SETTINGS",
+    "WRITE_SETTINGS",
+    "WRITE_SYNC_SETTINGS",
+    "WRITE_VOICEMAIL",
+)
+
+PERM_GROUP_PATTERNS: dict[str, str] = {
+    "sms": r"(SMS|MMS|WAP_PUSH)",
+    "telephony": r"(PHONE|CALL|VOICEMAIL|SIP|ACCEPT_HANDOVER)",
+    "location": r"(LOCATION|COARSE|FINE)",
+    "network_wifi": r"(INTERNET|NETWORK|WIFI|BLUETOOTH|NFC|APN|DATA_IN_BACKGROUND)",
+    "storage": r"(STORAGE|FILESYSTEMS|DOCUMENTS|MEDIA)",
+    "contacts_calendar": r"(CONTACTS|CALENDAR|ACCOUNTS)",
+    "admin_system": r"(ADMIN|SETTINGS|BOOT|SYSTEM_ALERT|KEYGUARD|ACCESSIBILITY|REBOOT|MASTER_CLEAR|DEVICE_STATS|USAGE_STATS|DUMP|DIAGNOSTIC|FACTORY_TEST|TASKS)",
+    "install_pkg": r"(INSTALL|DELETE_PACKAGES|PACKAGE|SHORTCUT)",
+}
 
 
 def load_real_malware() -> pd.DataFrame:
@@ -237,6 +419,46 @@ def collapse_exact_xy(
     return X_c[u_idx], y_c[u_idx], w
 
 
+def collapse_exact_xy_summed(
+    X: np.ndarray,
+    y: np.ndarray,
+    sample_weight: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Collapse identical (X[i], y[i]) pairs while summing sample_weight per unique pair."""
+    X_c = np.ascontiguousarray(X, dtype=np.float32)
+    if X_c.ndim != 2:
+        raise ValueError(f"X must be 2D, got shape {X_c.shape}")
+    y_c = np.ascontiguousarray(y, dtype=np.int64)
+    if y_c.ndim != 1:
+        raise ValueError(f"y must be 1D, got shape {y_c.shape}")
+    n = X_c.shape[0]
+    if y_c.shape[0] != n:
+        raise ValueError(f"y length ({y_c.shape[0]}) does not match X rows ({n}).")
+    w_c = np.ascontiguousarray(sample_weight, dtype=np.float64)
+    if w_c.ndim != 1 or w_c.shape[0] != n:
+        raise ValueError(f"sample_weight length ({w_c.shape}) does not match X rows ({n}).")
+    if not np.all(np.isfinite(w_c)):
+        raise ValueError("sample_weight must contain only finite values.")
+    if n == 0:
+        return X_c.copy(), y_c.copy(), np.empty(0, dtype=np.float64)
+
+    y_bytes = y_c.view(np.uint8).reshape(n, 8)
+    if X_c.shape[1] == 0:
+        dt = np.dtype((np.void, 8))
+        _, u_idx, u_inv = np.unique(y_bytes.view(dt).ravel(), return_index=True, return_inverse=True)
+        u_inv = np.asarray(u_inv, dtype=np.int64).ravel()
+        w_sum = np.bincount(u_inv, weights=w_c, minlength=u_idx.size).astype(np.float64)
+        return np.empty((u_idx.size, 0), dtype=np.float32), y_c[u_idx], w_sum
+
+    x_bytes = X_c.view(np.uint8).reshape(n, -1)
+    keys_raw = np.concatenate([x_bytes, y_bytes], axis=1)
+    dt = np.dtype((np.void, keys_raw.shape[1]))
+    _, u_idx, u_inv = np.unique(keys_raw.view(dt).ravel(), return_index=True, return_inverse=True)
+    u_inv = np.asarray(u_inv, dtype=np.int64).ravel()
+    w_sum = np.bincount(u_inv, weights=w_c, minlength=u_idx.size).astype(np.float64)
+    return X_c[u_idx], y_c[u_idx], w_sum
+
+
 def dedup_rows_with_inverse(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return unique float32 feature rows and a 1D inverse index map (X_u[inv] == X)."""
     X_c = np.ascontiguousarray(X, dtype=np.float32)
@@ -281,6 +503,167 @@ def fit_transform_tfidf_permissions(
         return np.hstack([num_part, perm_part])
 
     return _transform(X_tr_arr), [_transform(Xe) for Xe in X_eval_list]
+
+
+def fit_transform_rich_172(
+    X_tr_fit: np.ndarray,
+    X_eval_list: Sequence[np.ndarray],
+    perm_cols: Sequence[str] | None = None,
+    n_numeric: int = 6,
+    include_perm_groups: bool = False,
+) -> tuple[np.ndarray, list[np.ndarray], dict[str, Any]]:
+    """Strictly train-only rich feature transform derived solely from canonical static columns."""
+    X_tr_arr = np.asarray(X_tr_fit, dtype=np.float32)
+    if X_tr_arr.ndim != 2 or X_tr_arr.shape[0] == 0:
+        raise ValueError(f"X_tr_fit must be non-empty 2D, got shape {X_tr_arr.shape}")
+    if n_numeric < 0 or n_numeric > X_tr_arr.shape[1]:
+        raise ValueError(f"n_numeric ({n_numeric}) out of range for {X_tr_arr.shape[1]} columns.")
+
+    eval_arrays: list[np.ndarray] = []
+    for xe in X_eval_list:
+        xe_arr = np.asarray(xe, dtype=np.float32)
+        if xe_arr.ndim != 2 or xe_arr.shape[1] != X_tr_arr.shape[1]:
+            raise ValueError(
+                f"Expected 2D array with {X_tr_arr.shape[1]} columns, got shape {xe_arr.shape}"
+            )
+        eval_arrays.append(xe_arr)
+
+    n_perms = X_tr_arr.shape[1] - n_numeric
+    if perm_cols is not None:
+        perm_names = [str(c) for c in perm_cols]
+        if len(perm_names) != n_perms:
+            raise ValueError(f"perm_cols length ({len(perm_names)}) must match n_perms ({n_perms}).")
+    elif include_perm_groups:
+        if n_perms == 166:
+            perm_names = list(CANONICAL_PERM_COLS_166)
+        else:
+            raise ValueError("perm_cols must be provided when include_perm_groups=True and n_perms != 166.")
+    else:
+        perm_names = list(CANONICAL_PERM_COLS_166) if n_perms == 166 else [f"perm_{i}" for i in range(n_perms)]
+
+    if include_perm_groups:
+        group_names = list(PERM_GROUP_PATTERNS.keys())
+        group_col_indices: dict[str, list[int]] = {
+            g: [i for i, col_name in enumerate(perm_names) if re.search(pat, col_name, re.IGNORECASE)]
+            for g, pat in PERM_GROUP_PATTERNS.items()
+        }
+    else:
+        group_names = []
+        group_col_indices = {}
+
+    if n_perms > 0:
+        p_tr = np.maximum(0.0, X_tr_arr[:, n_numeric:])
+        tf: TfidfTransformer | None = TfidfTransformer(sublinear_tf=True, norm="l2").fit(p_tr)
+        idf = tf.idf_.astype(np.float64)
+    else:
+        tf = None
+        idf = np.empty(0, dtype=np.float64)
+
+    n_out = n_numeric + 5 + 5 + n_perms + (len(group_names) if include_perm_groups else 0)
+
+    def _transform(x_in: np.ndarray) -> np.ndarray:
+        n_rows = x_in.shape[0]
+        if n_rows == 0:
+            return np.empty((0, n_out), dtype=np.float32)
+
+        # Block 1: log1p of numeric manifest totals
+        if n_numeric > 0:
+            block1 = np.log1p(np.maximum(0.0, x_in[:, :n_numeric])).astype(np.float32)
+        else:
+            block1 = np.empty((n_rows, 0), dtype=np.float32)
+
+        # Block 2: 5 manifest ratio features
+        num_6 = np.zeros((n_rows, 6), dtype=np.float64)
+        k_copy = min(n_numeric, 6)
+        if k_copy > 0:
+            num_6[:, :k_copy] = np.maximum(0.0, x_in[:, :k_copy].astype(np.float64))
+        activities = num_6[:, 0]
+        nr_services = num_6[:, 1]
+        nr_receivers = num_6[:, 2]
+        total_intents = num_6[:, 3]
+        total_perm = num_6[:, 4]
+        nr_custom = num_6[:, 5]
+
+        perm_per_activity = total_perm / np.maximum(1.0, activities)
+        custom_perm_ratio = nr_custom / np.maximum(1.0, total_perm)
+        intents_per_component = total_intents / np.maximum(1.0, activities + nr_services + nr_receivers)
+        service_activity_ratio = nr_services / np.maximum(1.0, activities + nr_services)
+        receiver_intent_ratio = nr_receivers / np.maximum(1.0, total_intents)
+        block2 = np.column_stack([
+            perm_per_activity,
+            custom_perm_ratio,
+            intents_per_component,
+            service_activity_ratio,
+            receiver_intent_ratio,
+        ]).astype(np.float32)
+
+        # Block 3: 5 train-IDF permission-footprint stats
+        p_raw = np.maximum(0.0, x_in[:, n_numeric:])
+        p_bin = (p_raw > 0).astype(np.float64)
+        active_perms = p_bin.sum(axis=1)
+        log1p_active_perms = np.log1p(active_perms)
+        if n_perms > 0:
+            idf_sum = p_bin @ idf
+            idf_l2 = np.sqrt(p_bin @ (idf ** 2))
+            idf_max = np.where(active_perms > 0.0, np.max(p_bin * idf[None, :], axis=1), 0.0)
+            idf_mean = np.divide(idf_sum, active_perms, out=np.zeros_like(idf_sum), where=active_perms > 0.0)
+        else:
+            zeros = np.zeros(n_rows, dtype=np.float64)
+            idf_sum = zeros
+            idf_l2 = zeros
+            idf_max = zeros
+            idf_mean = zeros
+        block3 = np.column_stack([
+            log1p_active_perms,
+            idf_sum,
+            idf_l2,
+            idf_max,
+            idf_mean,
+        ]).astype(np.float32)
+
+        # Block 4: L2-normalized sublinear TF-IDF permissions
+        if tf is not None and n_perms > 0:
+            block4 = tf.transform(p_raw).toarray().astype(np.float32)
+        else:
+            block4 = np.empty((n_rows, 0), dtype=np.float32)
+
+        blocks = [block1, block2, block3, block4]
+
+        # Block 5: optional 8 functional permission-group counts
+        if include_perm_groups:
+            grp_cols = [
+                p_bin[:, group_col_indices[g]].sum(axis=1).astype(np.float32)
+                if group_col_indices[g]
+                else np.zeros(n_rows, dtype=np.float32)
+                for g in group_names
+            ]
+            blocks.append(np.column_stack(grp_cols).astype(np.float32))
+
+        return np.hstack(blocks).astype(np.float32, copy=False)
+
+    num_feat_names = [
+        f"log1p_{NUMERIC_MAPPED_COLS[i]}" if i < len(NUMERIC_MAPPED_COLS) else f"log1p_num_{i}"
+        for i in range(n_numeric)
+    ]
+    feature_names = (
+        num_feat_names
+        + list(ENGINEERED_RATIO_COLS)
+        + ["log1p_active_perms", "idf_sum", "idf_l2", "idf_max", "idf_mean"]
+        + [f"tfidf_{p}" for p in perm_names]
+        + ([f"perm_group_{g}" for g in group_names] if include_perm_groups else [])
+    )
+    meta: dict[str, Any] = {
+        "feature_names": feature_names,
+        "n_features_in": int(X_tr_arr.shape[1]),
+        "n_features_out": int(n_out),
+        "n_numeric": int(n_numeric),
+        "n_perms": int(n_perms),
+        "include_perm_groups": bool(include_perm_groups),
+        "idf": idf,
+        "group_names": group_names,
+        "group_col_indices": group_col_indices,
+    }
+    return _transform(X_tr_arr), [_transform(xe_arr) for xe_arr in eval_arrays], meta
 
 
 def make_dedup_dataset(df: pd.DataFrame, feature_cols: list[str], cutoff_year: int) -> tuple[pd.DataFrame, list[str], list[str]]:

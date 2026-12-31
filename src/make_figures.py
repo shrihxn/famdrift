@@ -1,7 +1,7 @@
 """Generate concise, colorblind-safe summary figures for README.md and extended results.
 
 Usage:
-    python src/make_figures.py [--mode {baseline,extended,fast,all}]
+    python src/make_figures.py [--mode {baseline,extended,fast,v2,all}]
 """
 
 from __future__ import annotations
@@ -1229,15 +1229,791 @@ def run_fast_figures(
     return True
 
 
+def _lookup_metric_triplet(
+    df: pd.DataFrame | None,
+    *,
+    model: str,
+    regime: str,
+    window: str,
+    mean_col: str,
+    lo_col: str,
+    hi_col: str,
+) -> tuple[float, float, float]:
+    if df is None or df.empty or "model" not in df.columns:
+        return np.nan, np.nan, np.nan
+    sub = df[df["model"].astype(str) == model]
+    if "regime" in sub.columns:
+        sub = sub[sub["regime"].astype(str) == regime]
+    if "window" in sub.columns:
+        sub = sub[sub["window"].astype(str) == window]
+    if sub.empty or mean_col not in sub.columns:
+        return np.nan, np.nan, np.nan
+    row = sub.iloc[0]
+    m = pd.to_numeric(row.get(mean_col), errors="coerce")
+    lo = pd.to_numeric(row.get(lo_col), errors="coerce") if lo_col in sub.columns else np.nan
+    hi = pd.to_numeric(row.get(hi_col), errors="coerce") if hi_col in sub.columns else np.nan
+    return (
+        float(m) if np.isfinite(m) else np.nan,
+        float(lo) if np.isfinite(lo) else np.nan,
+        float(hi) if np.isfinite(hi) else np.nan,
+    )
+
+
+def _lookup_et500_all172_metrics(
+    et18_vs_et500: pd.DataFrame | None,
+    ext_ms: pd.DataFrame | None,
+) -> dict[str, tuple[float, float, float]] | None:
+    empty_t = (np.nan, np.nan, np.nan)
+    dedup_t = _lookup_metric_triplet(
+        ext_ms,
+        model="ET500_all172",
+        regime="dedup_temporal_le2016",
+        window="POOLED_2017_2020",
+        mean_col="acc_mean",
+        lo_col="acc_date_ci_lo",
+        hi_col="acc_date_ci_hi",
+    )
+    if et18_vs_et500 is not None and not et18_vs_et500.empty and "model" in et18_vs_et500.columns:
+        sub = et18_vs_et500[et18_vs_et500["model"].astype(str) == "ET500_all172"]
+        if not sub.empty:
+            r = sub.iloc[0]
+            return {
+                "pooled_acc": (
+                    float(pd.to_numeric(r.get("acc_mean"), errors="coerce")),
+                    float(pd.to_numeric(r.get("acc_date_ci_lo"), errors="coerce")),
+                    float(pd.to_numeric(r.get("acc_date_ci_hi"), errors="coerce")),
+                ),
+                "excl_smsreg": (
+                    float(pd.to_numeric(r.get("acc_excl_smsreg_mean"), errors="coerce")),
+                    float(pd.to_numeric(r.get("acc_excl_smsreg_date_ci_lo"), errors="coerce")),
+                    float(pd.to_numeric(r.get("acc_excl_smsreg_date_ci_hi"), errors="coerce")),
+                ),
+                "pooled_mf1": (
+                    float(pd.to_numeric(r.get("mf1_mean"), errors="coerce")),
+                    float(pd.to_numeric(r.get("mf1_date_ci_lo"), errors="coerce")),
+                    float(pd.to_numeric(r.get("mf1_date_ci_hi"), errors="coerce")),
+                ),
+                "dedup_acc": dedup_t,
+            }
+    if ext_ms is not None and not ext_ms.empty and "model" in ext_ms.columns:
+        pooled_t = _lookup_metric_triplet(
+            ext_ms,
+            model="ET500_all172",
+            regime="temporal_le2016",
+            window="POOLED_2017_2020",
+            mean_col="acc_mean",
+            lo_col="acc_date_ci_lo",
+            hi_col="acc_date_ci_hi",
+        )
+        if np.isfinite(pooled_t[0]):
+            return {
+                "pooled_acc": pooled_t,
+                "excl_smsreg": _lookup_metric_triplet(
+                    ext_ms,
+                    model="ET500_all172",
+                    regime="temporal_le2016",
+                    window="POOLED_2017_2020_excl_SMSreg",
+                    mean_col="acc_mean",
+                    lo_col="acc_date_ci_lo",
+                    hi_col="acc_date_ci_hi",
+                ),
+                "pooled_mf1": _lookup_metric_triplet(
+                    ext_ms,
+                    model="ET500_all172",
+                    regime="temporal_le2016",
+                    window="POOLED_2017_2020",
+                    mean_col="mf1_present_mean",
+                    lo_col="mf1_present_date_ci_lo",
+                    hi_col="mf1_present_date_ci_hi",
+                ),
+                "dedup_acc": dedup_t,
+            }
+    return None
+
+
+def _select_v2_models_for_track(
+    v2_ms: pd.DataFrame,
+    track_name: str,
+    preferred: Sequence[str],
+    max_models: int = 3,
+) -> list[str]:
+    if v2_ms.empty or "model" not in v2_ms.columns:
+        return []
+    sub = v2_ms
+    if "track" in sub.columns:
+        sub = sub[sub["track"].astype(str) == track_name]
+    if "regime" in sub.columns and (sub["regime"].astype(str) == "temporal_le2016").any():
+        sub = sub[sub["regime"].astype(str) == "temporal_le2016"]
+    available = list(dict.fromkeys(str(m) for m in sub["model"].dropna()))
+    chosen = [m for m in preferred if m in available]
+    if len(chosen) < max_models:
+        for m in available:
+            if m not in chosen:
+                chosen.append(m)
+                if len(chosen) >= max_models:
+                    break
+    return chosen
+
+
+_V2_MODEL_LABELS: dict[str, str] = {
+    "ET18": "ET18 (base)",
+    "ET500_all172": "ET500_all172 (base)",
+    "FastDriftBlend": "FastDriftBlend (base)",
+    "ET500_rich182": "ET500_rich182",
+    "RF500_tfidf_u": "RF500_tfidf_u",
+    "DriftStack_v2_expcv": "DriftStack_v2_expcv",
+    "DriftStack_v2_recency_expcv": "DriftStack_v2_recency",
+    "DriftBlend_v2_equal": "DriftBlend_v2_equal",
+    "DriftStack_v2_RegSLD_pooled": "RegSLD (pooled)",
+    "DriftStack_v2_RegSLD_perwin": "RegSLD (per-win)",
+    "DriftStack_v2_RLLS_pooled": "RLLS (pooled)",
+    "DriftStack_v2_RLLS_perwin": "RLLS (per-win)",
+    "ET500_rich182_RegSLD_pooled": "ET500_rich RegSLD",
+}
+
+
+def _v2_short_model(name: str) -> str:
+    return _V2_MODEL_LABELS.get(str(name), _short_label(str(name), max_len=24))
+
+
+def fig9_v2_inductive_and_shift_comparison(
+    v2_ms: pd.DataFrame,
+    *,
+    base_ms: pd.DataFrame | None = None,
+    et18_vs_et500: pd.DataFrame | None = None,
+    fast_ms: pd.DataFrame | None = None,
+    ext_ms: pd.DataFrame | None = None,
+    out_dir: Path = RESULTS_FIGURES_DIR,
+) -> None:
+    """Plot Canonical Baselines vs. Track 1 Inductive vs. Track 2 Label-Shift across 4 metrics."""
+    if v2_ms.empty:
+        raise ValueError("v2_metrics_summary.csv is empty")
+
+    entries: list[dict[str, object]] = []
+
+    def _from_standard_df(df: pd.DataFrame, model_name: str, group: str, color: str) -> dict[str, object] | None:
+        pooled_acc = _lookup_metric_triplet(
+            df, model=model_name, regime="temporal_le2016", window="POOLED_2017_2020",
+            mean_col="acc_mean", lo_col="acc_date_ci_lo", hi_col="acc_date_ci_hi",
+        )
+        if not np.isfinite(pooled_acc[0]):
+            return None
+        return {
+            "group": group,
+            "model": model_name,
+            "label": _v2_short_model(model_name),
+            "color": color,
+            "pooled_acc": pooled_acc,
+            "excl_smsreg": _lookup_metric_triplet(
+                df, model=model_name, regime="temporal_le2016", window="POOLED_2017_2020_excl_SMSreg",
+                mean_col="acc_mean", lo_col="acc_date_ci_lo", hi_col="acc_date_ci_hi",
+            ),
+            "pooled_mf1": _lookup_metric_triplet(
+                df, model=model_name, regime="temporal_le2016", window="POOLED_2017_2020",
+                mean_col="mf1_present_mean", lo_col="mf1_present_date_ci_lo", hi_col="mf1_present_date_ci_hi",
+            ),
+            "dedup_acc": _lookup_metric_triplet(
+                df, model=model_name, regime="dedup_temporal_le2016", window="POOLED_2017_2020",
+                mean_col="acc_mean", lo_col="acc_date_ci_lo", hi_col="acc_date_ci_hi",
+            ),
+        }
+
+    # Group 1: Canonical Baselines
+    if base_ms is not None and not base_ms.empty:
+        row_et18 = _from_standard_df(base_ms, "ET18", "Canonical Baselines", C_GRAY)
+        if row_et18 is not None:
+            entries.append(row_et18)
+    et500_metrics = _lookup_et500_all172_metrics(et18_vs_et500, ext_ms)
+    if et500_metrics is not None:
+        entries.append(
+            {
+                "group": "Canonical Baselines",
+                "model": "ET500_all172",
+                "label": _v2_short_model("ET500_all172"),
+                "color": C_GRAY,
+                **et500_metrics,
+            }
+        )
+    if fast_ms is not None and not fast_ms.empty:
+        row_fast = _from_standard_df(fast_ms, "FastDriftBlend", "Canonical Baselines", C_GRAY)
+        if row_fast is not None:
+            entries.append(row_fast)
+
+    # Group 2: Track 1 (Purely Inductive)
+    t1_models = _select_v2_models_for_track(
+        v2_ms,
+        "inductive",
+        ("ET500_rich182", "RF500_tfidf_u", "DriftStack_v2_expcv"),
+        max_models=3,
+    )
+    v2_t1_df = v2_ms[v2_ms["track"].astype(str) == "inductive"] if "track" in v2_ms.columns else v2_ms
+    for m in t1_models:
+        row_t1 = _from_standard_df(v2_t1_df, m, "Track 1: Purely Inductive", C_BLUE)
+        if row_t1 is not None:
+            entries.append(row_t1)
+
+    # Group 3: Track 2 (Unsupervised Label-Shift, X_test only)
+    has_track2 = "track" in v2_ms.columns and (v2_ms["track"].astype(str) == "transductive_label_shift").any()
+    if has_track2:
+        t2_models = _select_v2_models_for_track(
+            v2_ms,
+            "transductive_label_shift",
+            ("ET500_rich182_RegSLD_pooled", "DriftStack_v2_RegSLD_perwin", "DriftStack_v2_RLLS_pooled"),
+            max_models=3,
+        )
+        v2_t2_df = v2_ms[v2_ms["track"].astype(str) == "transductive_label_shift"]
+        for m in t2_models:
+            row_t2 = _from_standard_df(v2_t2_df, m, "Track 2: Label-Shift (X_test only)", C_GREEN)
+            if row_t2 is not None:
+                entries.append(row_t2)
+
+    if not entries:
+        raise ValueError("No valid temporal rows found in v2_metrics_summary.csv for comparison figure")
+
+    # Assign y coordinates top-to-bottom with visual group gaps
+    y_coords: list[float] = []
+    group_spans: list[tuple[str, str, float, float]] = []
+    divider_ys: list[float] = []
+    cur_y = 0.0
+    # Build bottom-to-top by reversing entries so Group 1 sits at top
+    rev_entries = list(reversed(entries))
+    prev_grp = None
+    grp_start = 0.0
+    for idx, ent in enumerate(rev_entries):
+        grp = str(ent["group"])
+        if prev_grp is not None and grp != prev_grp:
+            group_spans.append((prev_grp, str(rev_entries[idx - 1]["color"]), grp_start - 0.42, cur_y - 0.58))
+            divider_ys.append(cur_y - 0.25)
+            cur_y += 0.50
+            grp_start = cur_y
+        y_coords.append(cur_y)
+        prev_grp = grp
+        cur_y += 1.0
+    if prev_grp is not None:
+        group_spans.append((prev_grp, str(rev_entries[-1]["color"]), grp_start - 0.42, cur_y - 0.58))
+
+    y_arr = np.asarray(y_coords, dtype=float)
+    fig_h = float(np.clip(0.44 * len(rev_entries) + 2.2, 4.3, 6.4))
+    fig, axes = plt.subplots(1, 4, figsize=(12.8, fig_h), sharey=True)
+
+    metric_specs = [
+        ("pooled_acc", "Pooled 2017-2020\nAccuracy (%)"),
+        ("excl_smsreg", "Excl. SMSreg\nAccuracy (%)"),
+        ("pooled_mf1", "Pooled 2017-2020\nMacro-F1 (%)"),
+        ("dedup_acc", "Dedup Time-Ordered\nAccuracy (%)"),
+    ]
+
+    for ax, (mkey, title) in zip(axes, metric_specs):
+        for _, gcol, y_lo, y_hi in group_spans:
+            ax.axhspan(y_lo, y_hi, color=gcol, alpha=0.055, zorder=0)
+        for dy in divider_ys:
+            ax.axhline(dy, color="#94A3B8", linestyle="--", linewidth=0.95, zorder=1)
+
+        vals = [ent[mkey][0] for ent in rev_entries]  # type: ignore[index]
+        los = [ent[mkey][1] for ent in rev_entries]  # type: ignore[index]
+        his = [ent[mkey][2] for ent in rev_entries]  # type: ignore[index]
+
+        finite_edges = [v for v in vals if np.isfinite(v)] + [
+            h for v, h in zip(vals, his) if np.isfinite(v) and np.isfinite(h)
+        ]
+        max_edge = max(finite_edges) if finite_edges else 50.0
+        x_lim = max(45.0, min(115.0, max_edge * 1.28 + 5.0))
+
+        for yi, ent, v, lo, hi in zip(y_arr, rev_entries, vals, los, his):
+            col = str(ent["color"])
+            if not np.isfinite(v):
+                ax.text(2.0, yi, "N/A", va="center", ha="left", fontsize=7.6, color=C_GRAY, style="italic")
+                continue
+            ax.barh(yi, v, height=0.60, color=col, edgecolor=C_DARK, linewidth=0.7, alpha=0.90, zorder=3)
+            right_edge = v
+            if np.isfinite(lo) and np.isfinite(hi):
+                err_lo = max(0.0, v - lo)
+                err_hi = max(0.0, hi - v)
+                ax.errorbar(
+                    v, yi, xerr=[[err_lo], [err_hi]], fmt="none",
+                    ecolor=C_DARK, elinewidth=1.35, capsize=3.2, zorder=4,
+                )
+                right_edge = max(right_edge, hi)
+            ax.text(
+                right_edge + max(1.2, 0.025 * x_lim),
+                yi,
+                f"{v:.1f}%",
+                va="center",
+                ha="left",
+                fontsize=7.9,
+                fontweight="bold",
+                zorder=5,
+            )
+
+        ax.set_xlim(0, x_lim)
+        ax.set_title(title, fontsize=10.0)
+        ax.set_xlabel("Score (%) [95% Date CI]", fontsize=8.8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    axes[0].set_yticks(y_arr)
+    axes[0].set_yticklabels([str(ent["label"]) for ent in rev_entries], fontsize=8.7, fontweight="bold")
+    axes[0].set_ylim(-0.6, float(y_arr.max()) + 0.6)
+
+    from matplotlib.patches import Patch
+
+    legend_handles: list[Patch] = []
+    seen_groups: set[str] = set()
+    for ent in entries:
+        grp = str(ent["group"])
+        if grp not in seen_groups:
+            seen_groups.add(grp)
+            legend_handles.append(
+                Patch(facecolor=str(ent["color"]), edgecolor=C_DARK, linewidth=0.7, alpha=0.90, label=grp)
+            )
+
+    subtitle = (
+        "Canonical Baselines vs. Track 1 (Purely Inductive) vs. Track 2 (Unsupervised Label-Shift, X_test only)"
+        if has_track2
+        else "Canonical Baselines vs. Track 1 (Purely Inductive) — Track 2 omitted (--no-transductive)"
+    )
+    fig.suptitle(subtitle, fontsize=11.3, fontweight="bold", y=0.98)
+    fig.tight_layout(rect=(0.0, 0.08, 1.0, 0.93))
+    fig.legend(
+        handles=legend_handles,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.01),
+        ncol=len(legend_handles),
+        fontsize=8.6,
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor="#CBD5E1",
+    )
+    save_fig(fig, "v2_inductive_and_shift_comparison.png", out_dir=out_dir)
+
+
+def fig10_v2_calibration_rejection_priors(
+    v2_ra: pd.DataFrame,
+    v2_priors: pd.DataFrame,
+    out_dir: Path = RESULTS_FIGURES_DIR,
+) -> None:
+    """Plot 3-panel v2 calibration/coverage, selective risk-coverage, and Track 2 priors."""
+    if v2_ra.empty:
+        raise ValueError("v2_calibration_rejection_aut.csv is empty")
+
+    fig, axes = plt.subplots(1, 3, figsize=(12.8, 4.2))
+
+    # ------------------------------------------------------------------
+    # Panel (a): Calibration ECE & tau >= 0.3 coverage on POOLED_2017_2020
+    # ------------------------------------------------------------------
+    ax0 = axes[0]
+    cal_df = v2_ra[v2_ra["record_type"].astype(str) == "calibration"].copy() if "record_type" in v2_ra.columns else pd.DataFrame()
+    if not cal_df.empty and "window" in cal_df.columns and (cal_df["window"].astype(str) == "POOLED_2017_2020").any():
+        cal_df = cal_df[cal_df["window"].astype(str) == "POOLED_2017_2020"].copy()
+    if not cal_df.empty and "ece" in cal_df.columns:
+        cal_df["ece"] = pd.to_numeric(cal_df["ece"], errors="coerce")
+        cal_df = cal_df.dropna(subset=["ece"])
+
+    rej_tau = v2_ra[v2_ra["record_type"].astype(str) == "rejection"].copy() if "record_type" in v2_ra.columns else pd.DataFrame()
+    if not rej_tau.empty:
+        if "window" in rej_tau.columns and (rej_tau["window"].astype(str) == "POOLED_2017_2020").any():
+            rej_tau = rej_tau[rej_tau["window"].astype(str) == "POOLED_2017_2020"].copy()
+        if "score_kind" in rej_tau.columns and (rej_tau["score_kind"].astype(str) == "max_prob").any():
+            rej_tau = rej_tau[rej_tau["score_kind"].astype(str) == "max_prob"].copy()
+        if "threshold_kind" in rej_tau.columns and (rej_tau["threshold_kind"].astype(str) == "tau").any():
+            rej_tau = rej_tau[rej_tau["threshold_kind"].astype(str) == "tau"].copy()
+        if "tau" in rej_tau.columns:
+            tau_vals = pd.to_numeric(rej_tau["tau"], errors="coerce")
+            rej_tau = rej_tau[np.isclose(tau_vals, 0.3, atol=1e-6)].copy()
+        if "coverage" in rej_tau.columns:
+            rej_tau["coverage"] = pd.to_numeric(rej_tau["coverage"], errors="coerce")
+            rej_tau = rej_tau.dropna(subset=["coverage"])
+
+    has_any_cov = False
+    if not cal_df.empty:
+        preferred_pairs = [
+            ("ET500_rich182", "Uncalibrated", "ET500_rich\nUncal"),
+            ("ET500_rich182", "Unbounded_TS_2016", "ET500_rich\nUnb. TS"),
+            ("ET500_rich182", "LS_TempScale_2016", "ET500_rich\nLS-TS16"),
+            ("DriftStack_v2_expcv", "Uncalibrated", "Stack_v2\nUncal"),
+            ("DriftStack_v2_expcv", "TempScale_ExpCV", "Stack_v2\nTS-ExpCV"),
+            ("DriftStack_v2_expcv", "DedupOOF_Sigmoid_CV3", "Stack_v2\nDedupSig"),
+        ]
+        avail_pairs = {
+            (str(r["model"]), str(r["calibration"]))
+            for _, r in cal_df[["model", "calibration"]].drop_duplicates().iterrows()
+        }
+        chosen_pairs = [p for p in preferred_pairs if (p[0], p[1]) in avail_pairs]
+        if len(chosen_pairs) < 3:
+            rej_avail = set()
+            if not rej_tau.empty and {"model", "calibration"}.issubset(rej_tau.columns):
+                rej_avail = {
+                    (str(r["model"]), str(r["calibration"]))
+                    for _, r in rej_tau[["model", "calibration"]].drop_duplicates().iterrows()
+                }
+            # Prioritize pairs that also have tau=0.3 coverage
+            rest_pairs = sorted(avail_pairs, key=lambda p: (0 if p in rej_avail else 1, p[0], p[1]))
+            for m, c in rest_pairs:
+                if all((m, c) != (cm, cc) for cm, cc, _ in chosen_pairs):
+                    short_m = _short_label(m.replace("ET500_rich182", "ET500_rich").replace("DriftStack_v2_expcv", "Stack_v2"), 12)
+                    short_c = (
+                        c.replace("Unbounded_TS_2016", "Unb. TS")
+                        .replace("LS_TempScale_2016", "LS-TS16")
+                        .replace("TempScale_ExpCV", "TS-ExpCV")
+                        .replace("DedupOOF_Sigmoid_CV3", "DedupSig")
+                        .replace("Uncalibrated", "Uncal")
+                    )
+                    chosen_pairs.append((m, c, f"{short_m}\n{short_c}"))
+                    if len(chosen_pairs) >= 6:
+                        break
+
+        ece_vals: list[float] = []
+        cov_vals: list[float] = []
+        x_labels: list[str] = []
+        for m, c, lbl in chosen_pairs:
+            sub_e = cal_df[(cal_df["model"].astype(str) == m) & (cal_df["calibration"].astype(str) == c)]["ece"]
+            ece_vals.append(float(sub_e.mean()))
+            cov_v = np.nan
+            if not rej_tau.empty and {"model", "calibration"}.issubset(rej_tau.columns):
+                sub_c = rej_tau[(rej_tau["model"].astype(str) == m) & (rej_tau["calibration"].astype(str) == c)]["coverage"]
+                if not sub_c.empty:
+                    cov_v = float(sub_c.mean())
+                    if cov_v <= 1.05:
+                        cov_v *= 100.0
+            cov_vals.append(cov_v)
+            x_labels.append(lbl)
+
+        x = np.arange(len(chosen_pairs), dtype=float)
+        has_any_cov = any(np.isfinite(cv) for cv in cov_vals)
+        bar_w = 0.36 if has_any_cov else 0.54
+        offs_e = -bar_w / 2.0 if has_any_cov else 0.0
+
+        ece_max = max(0.08, max(ece_vals) * 1.38)
+        b_ece = ax0.bar(
+            x + offs_e, ece_vals, width=bar_w, color=C_VERMILION, edgecolor=C_DARK,
+            linewidth=0.7, alpha=0.90, label="ECE (lower better)",
+        )
+        for xi, v in zip(x + offs_e, ece_vals):
+            ax0.text(
+                xi - (0.03 if has_any_cov else 0.0),
+                v + 0.024 * ece_max,
+                f"{v:.2f}",
+                ha="center",
+                va="bottom",
+                fontsize=6.4,
+                fontweight="bold",
+                color=C_VERMILION,
+            )
+
+        ax0.set_ylim(0, ece_max)
+        ax0.set_ylabel("ECE (Pooled 2017-2020)", fontsize=8.8, color=C_VERMILION)
+        ax0.tick_params(axis="y", labelcolor=C_VERMILION)
+
+        legend_items = [b_ece]
+        if has_any_cov:
+            ax0_r = ax0.twinx()
+            ax0_r.grid(False)
+            plot_cov_x = [xi + bar_w / 2.0 for xi, cv in zip(x, cov_vals) if np.isfinite(cv)]
+            plot_cov_v = [cv for cv in cov_vals if np.isfinite(cv)]
+            b_cov = ax0_r.bar(
+                plot_cov_x, plot_cov_v, width=bar_w, color=C_BLUE, edgecolor=C_DARK,
+                linewidth=0.7, alpha=0.88, label="tau>=0.3 Cov (%)",
+            )
+            for xi, cv in zip(plot_cov_x, plot_cov_v):
+                ax0_r.text(
+                    xi + 0.03,
+                    cv + 2.2,
+                    f"{cv:.0f}%",
+                    ha="center",
+                    va="bottom",
+                    fontsize=6.4,
+                    fontweight="bold",
+                    color=C_BLUE,
+                )
+            ax0_r.set_ylim(0, 126.0)
+            ax0_r.set_ylabel("Coverage at tau >= 0.3 (%)", fontsize=8.8, color=C_BLUE)
+            ax0_r.tick_params(axis="y", labelcolor=C_BLUE)
+            ax0_r.spines["top"].set_visible(False)
+            legend_items.append(b_cov)
+
+        ax0.set_xticks(x)
+        ax0.set_xticklabels(x_labels, fontsize=7.3, rotation=22, ha="right")
+        ax0.legend(
+            legend_items,
+            [h.get_label() for h in legend_items],
+            loc="upper right",
+            fontsize=7.3,
+            frameon=True,
+            facecolor="#FFFFFF",
+            edgecolor="#CBD5E1",
+        )
+    else:
+        ax0.text(0.5, 0.5, "No calibration rows", ha="center", va="center", transform=ax0.transAxes, color=C_GRAY)
+    ax0.set_title("(a) Calibration ECE & tau>=0.3 Coverage", fontsize=10.0)
+    ax0.spines["top"].set_visible(False)
+    if not has_any_cov:
+        ax0.spines["right"].set_visible(False)
+
+    # ------------------------------------------------------------------
+    # Panel (b): Selective Prediction Risk-Coverage / AURC
+    # ------------------------------------------------------------------
+    ax1 = axes[1]
+    rej_df = v2_ra[v2_ra["record_type"].astype(str) == "rejection"].copy() if "record_type" in v2_ra.columns else pd.DataFrame()
+    if not rej_df.empty and {"coverage", "retained_acc"}.issubset(rej_df.columns):
+        rej_df["coverage"] = pd.to_numeric(rej_df["coverage"], errors="coerce")
+        rej_df["retained_acc"] = pd.to_numeric(rej_df["retained_acc"], errors="coerce")
+        rej_df = rej_df.dropna(subset=["coverage", "retained_acc"])
+    if not rej_df.empty:
+        rej_df["_cov_pct"] = rej_df["coverage"] * (100.0 if rej_df["coverage"].max() <= 1.05 else 1.0)
+        rej_df["_acc_pct"] = rej_df["retained_acc"] * (100.0 if rej_df["retained_acc"].max() <= 1.05 else 1.0)
+        if "score_kind" not in rej_df.columns:
+            rej_df["score_kind"] = "max_prob"
+
+        curve_specs = [
+            ("DriftStack_v2_expcv", "TempScale_ExpCV", "POOLED_2017_2020", "max_prob", "Stack (Pooled, max_prob)", C_BLUE, "-", "o"),
+            ("DriftStack_v2_expcv", "TempScale_ExpCV", "POOLED_2017_2020", "neg_entropy", "Stack (Pooled, neg_ent)", C_SKY, "--", "s"),
+            ("DriftStack_v2_expcv", "TempScale_ExpCV", "POOLED_2017_2020_excl_SMSreg", "max_prob", "Stack (Excl.SMS, max_prob)", C_VERMILION, "-", "^"),
+            ("DriftStack_v2_expcv", "TempScale_ExpCV", "POOLED_2017_2020_excl_SMSreg", "neg_entropy", "Stack (Excl.SMS, neg_ent)", C_ORANGE, "--", "D"),
+        ]
+        plotted_curves = 0
+        x_min_b, y_min_b, y_max_b = 100.0, 100.0, 0.0
+
+        def _plot_curve_df(sub: pd.DataFrame, base_lbl: str, col: str, ls: str, mk: str) -> bool:
+            nonlocal x_min_b, y_min_b, y_max_b
+            if sub.empty:
+                return False
+            sub_use = sub
+            if "threshold_kind" in sub.columns:
+                cov_t = sub[sub["threshold_kind"].astype(str) == "coverage_target"]
+                if len(cov_t) >= 2:
+                    sub_use = cov_t
+            grp_cols = [c for c in ("threshold_kind", "tau", "target_coverage") if c in sub_use.columns]
+            if grp_cols:
+                pts = sub_use.groupby(grp_cols, dropna=False, as_index=False)[["_cov_pct", "_acc_pct"]].mean()
+            else:
+                pts = sub_use[["_cov_pct", "_acc_pct"]].copy()
+            pts = pts.sort_values("_cov_pct")
+            cov_s = pts["_cov_pct"].to_numpy(dtype=float)
+            acc_s = pts["_acc_pct"].to_numpy(dtype=float)
+            if len(cov_s) == 0:
+                return False
+            aurc_txt = ""
+            if "aurc" in sub_use.columns and sub_use["aurc"].notna().any():
+                aurc_val = float(pd.to_numeric(sub_use["aurc"], errors="coerce").dropna().mean())
+                if np.isfinite(aurc_val):
+                    aurc_txt = f" (AURC={aurc_val:.3f})"
+            ax1.plot(
+                cov_s, acc_s, linestyle=ls, marker=mk, markersize=4.5,
+                linewidth=1.9, color=col, label=f"{base_lbl}{aurc_txt}",
+            )
+            x_min_b = min(x_min_b, float(np.nanmin(cov_s)))
+            y_min_b = min(y_min_b, float(np.nanmin(acc_s)))
+            y_max_b = max(y_max_b, float(np.nanmax(acc_s)))
+            return True
+
+        for m, c, w, sk, lbl, col, ls, mk in curve_specs:
+            sub = rej_df[
+                (rej_df["model"].astype(str) == m)
+                & (rej_df["calibration"].astype(str) == c)
+                & (rej_df["window"].astype(str) == w)
+                & (rej_df["score_kind"].astype(str) == sk)
+            ]
+            if _plot_curve_df(sub, lbl, col, ls, mk):
+                plotted_curves += 1
+
+        if plotted_curves == 0:
+            # Fallback for smaller/custom synthetic mocks
+            styles = [(C_BLUE, "-", "o"), (C_SKY, "--", "s"), (C_VERMILION, "-", "^"), (C_ORANGE, "--", "D")]
+            for idx, ((m, c, w, sk), grp) in enumerate(rej_df.groupby(["model", "calibration", "window", "score_kind"], sort=False)):
+                if idx >= 4:
+                    break
+                win_tag = "Excl.SMS" if "excl_SMSreg" in str(w) else "Pooled"
+                lbl = f"{_short_label(str(m), 12)} ({win_tag}, {sk})"
+                col, ls, mk = styles[idx % len(styles)]
+                if _plot_curve_df(grp, lbl, col, ls, mk):
+                    plotted_curves += 1
+
+        if plotted_curves > 0:
+            ax1.set_xlim(max(0.0, x_min_b - 8.0), 105.0)
+            ax1.set_ylim(max(0.0, y_min_b - 16.0), min(104.0, y_max_b + 8.0))
+            ax1.set_xlabel("Coverage (% Retained)", fontsize=8.8)
+            ax1.set_ylabel("Retained Accuracy (%)", fontsize=8.8)
+            ax1.legend(loc="lower left", fontsize=6.6, frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1")
+        else:
+            ax1.text(0.5, 0.5, "No rejection curves", ha="center", va="center", transform=ax1.transAxes, color=C_GRAY)
+    else:
+        ax1.text(0.5, 0.5, "No rejection rows", ha="center", va="center", transform=ax1.transAxes, color=C_GRAY)
+    ax1.set_title("(b) Risk-Coverage: max_prob vs. neg_entropy", fontsize=10.0)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+
+    # ------------------------------------------------------------------
+    # Panel (c): Track 2 Recovered q_hat vs. Actual Priors Across Windows
+    # ------------------------------------------------------------------
+    ax2 = axes[2]
+    pri_df = v2_priors.copy() if v2_priors is not None else pd.DataFrame()
+    if not pri_df.empty and "track" in pri_df.columns:
+        pri_df = pri_df[pri_df["track"].astype(str) == "transductive_label_shift"].copy()
+
+    if pri_df.empty:
+        ax2.text(
+            0.5,
+            0.5,
+            "No Track 2 label-shift rows\n(--no-transductive)",
+            ha="center",
+            va="center",
+            transform=ax2.transAxes,
+            fontsize=9.2,
+            color=C_GRAY,
+        )
+        ax2.set_xticks([])
+        ax2.set_yticks([])
+    else:
+        if "adaptation_mode" in pri_df.columns and (pri_df["adaptation_mode"].astype(str) == "per_window_batch").any():
+            pri_df = pri_df[pri_df["adaptation_mode"].astype(str) == "per_window_batch"].copy()
+
+        avail_models = list(dict.fromkeys(str(m) for m in pri_df["model"].dropna()))
+        chosen_model = None
+        for cand in ("DriftStack_v2_RegSLD_perwin", "DriftStack_v2_RegSLD_pooled"):
+            if cand in avail_models:
+                chosen_model = cand
+                break
+        if chosen_model is None:
+            regsld_cands = [m for m in avail_models if "RegSLD" in m]
+            chosen_model = regsld_cands[0] if regsld_cands else avail_models[0]
+        pri_df = pri_df[pri_df["model"].astype(str) == chosen_model].copy()
+
+        target_wins = ["2017", "2018", "2019-2020"]
+        avail_wins = [w for w in target_wins if (pri_df["window"].astype(str) == w).any()]
+        if not avail_wins:
+            avail_wins = list(dict.fromkeys(str(w) for w in pri_df["window"].dropna()))[:3]
+        pri_df = pri_df[pri_df["window"].astype(str).isin(avail_wins)].copy()
+
+        for col in ("q_hat_mean", "q_hat_std", "q_actual"):
+            if col in pri_df.columns:
+                pri_df[col] = pd.to_numeric(pri_df[col], errors="coerce")
+
+        max_q_vals = [
+            float(v)
+            for v in (pri_df["q_actual"].max(), pri_df["q_hat_mean"].max())
+            if pd.notna(v) and np.isfinite(v)
+        ]
+        max_q = max(max_q_vals) if max_q_vals else 1.0
+        scale = 100.0 if max_q <= 1.05 else 1.0
+
+        fam_peak = pri_df.groupby("family")["q_actual"].max().sort_values(ascending=False)
+        pref_fams = [f for f in ("SMSreg", "Malap", "Agent") if f in fam_peak.index]
+        for f in fam_peak.index:
+            if f not in pref_fams:
+                pref_fams.append(str(f))
+            if len(pref_fams) >= 3:
+                break
+        pref_fams = pref_fams[:3]
+
+        fam_cols = [C_VERMILION, C_BLUE, C_GREEN, C_ORANGE]
+        x_w = np.arange(len(avail_wins), dtype=float)
+        y_max_c = 10.0
+
+        for fi, fam in enumerate(pref_fams):
+            f_sub = pri_df[pri_df["family"].astype(str) == fam]
+            q_act = []
+            q_hat = []
+            q_std = []
+            for w in avail_wins:
+                rw = f_sub[f_sub["window"].astype(str) == w]
+                if rw.empty:
+                    q_act.append(np.nan)
+                    q_hat.append(np.nan)
+                    q_std.append(0.0)
+                else:
+                    q_act.append(float(rw.iloc[0]["q_actual"]) * scale)
+                    q_hat.append(float(rw.iloc[0]["q_hat_mean"]) * scale)
+                    sd_v = rw.iloc[0].get("q_hat_std", 0.0)
+                    q_std.append(float(sd_v) * scale if np.isfinite(sd_v) else 0.0)
+            col = fam_cols[fi % len(fam_cols)]
+            q_act_a = np.asarray(q_act, dtype=float)
+            q_hat_a = np.asarray(q_hat, dtype=float)
+            q_std_a = np.asarray(q_std, dtype=float)
+            valid_a = np.isfinite(q_act_a)
+            valid_h = np.isfinite(q_hat_a)
+            if valid_a.any():
+                ax2.plot(
+                    x_w[valid_a], q_act_a[valid_a], linestyle="--", marker="s",
+                    markersize=5.2, markerfacecolor="#FFFFFF", linewidth=1.7, color=col, label=f"{fam} actual",
+                )
+                y_max_c = max(y_max_c, float(np.nanmax(q_act_a[valid_a])))
+            if valid_h.any():
+                ax2.errorbar(
+                    x_w[valid_h], q_hat_a[valid_h], yerr=q_std_a[valid_h], linestyle="-", marker="o",
+                    markersize=5.2, linewidth=2.0, capsize=3.2, color=col, label=f"{fam} q_hat",
+                )
+                y_max_c = max(y_max_c, float(np.nanmax(q_hat_a[valid_h] + q_std_a[valid_h])))
+
+        ax2.set_xticks(x_w)
+        ax2.set_xticklabels(avail_wins, fontsize=8.8)
+        ax2.set_xlim(-0.35, max(0.35, len(avail_wins) - 0.65))
+        ax2.set_ylim(0, min(105.0, y_max_c * 1.24))
+        ax2.set_ylabel("Family Prior Share (%)", fontsize=9.0)
+        ax2.set_xlabel("Evaluation Window", fontsize=9.0)
+        ax2.legend(loc="upper right", ncol=2, fontsize=6.8, frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1")
+    ax2.set_title("(c) Track 2 Priors: q_hat vs. Actual", fontsize=10.0)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    fig.suptitle("FAMDrift v2: Probability Calibration, Selective Rejection, and Label-Shift Prior Recovery", fontsize=11.5, fontweight="bold", y=0.99)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+    save_fig(fig, "v2_calibration_rejection_priors.png", out_dir=out_dir)
+
+
+def run_v2_figures(
+    tables_dir: Path = TABLES_DIR,
+    out_dir: Path = RESULTS_FIGURES_DIR,
+    *,
+    require: bool = True,
+) -> bool:
+    v2_ms_path = tables_dir / "v2_metrics_summary.csv"
+    v2_ra_path = tables_dir / "v2_calibration_rejection_aut.csv"
+    v2_pr_path = tables_dir / "v2_label_shift_priors.csv"
+    missing = [str(p) for p in (v2_ms_path, v2_ra_path, v2_pr_path) if not p.exists()]
+    if missing:
+        if require:
+            raise FileNotFoundError(f"v2 figure inputs missing: {', '.join(missing)}")
+        print(
+            "Notice: skipping v2 figures because v2 CSVs are not present "
+            f"({', '.join(Path(m).name for m in missing)})."
+        )
+        return False
+
+    v2_ms = pd.read_csv(v2_ms_path)
+    v2_ra = pd.read_csv(v2_ra_path)
+    v2_priors = pd.read_csv(v2_pr_path)
+
+    base_ms_path = tables_dir / "metrics_summary.csv"
+    et18_vs_et500_path = tables_dir / "et18_vs_et500.csv"
+    fast_ms_path = tables_dir / "fast_metrics_summary.csv"
+    ext_ms_path = tables_dir / "extended_metrics_summary.csv"
+
+    base_ms = pd.read_csv(base_ms_path) if base_ms_path.exists() else None
+    et18_vs_et500 = pd.read_csv(et18_vs_et500_path) if et18_vs_et500_path.exists() else None
+    fast_ms = pd.read_csv(fast_ms_path) if fast_ms_path.exists() else None
+    ext_ms = pd.read_csv(ext_ms_path) if ext_ms_path.exists() else None
+
+    fig9_v2_inductive_and_shift_comparison(
+        v2_ms,
+        base_ms=base_ms,
+        et18_vs_et500=et18_vs_et500,
+        fast_ms=fast_ms,
+        ext_ms=ext_ms,
+        out_dir=out_dir,
+    )
+    fig10_v2_calibration_rejection_priors(v2_ra, v2_priors, out_dir=out_dir)
+    return True
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate FAMDrift baseline, extended, and fast benchmark summary figures from CSV tables.",
+        description="Generate FAMDrift baseline, extended, fast, and v2 benchmark summary figures from CSV tables.",
     )
     parser.add_argument(
         "--mode",
-        choices=("baseline", "extended", "fast", "all"),
+        choices=("baseline", "extended", "fast", "v2", "all"),
         default="all",
-        help="Figure set to generate under results/figures/: baseline, extended, fast, or all (default).",
+        help="Figure set to generate under results/figures/: baseline, extended, fast, v2, or all (default).",
     )
     return parser.parse_args(argv)
 
@@ -1264,6 +2040,12 @@ def main(
             tables_dir=tables_dir,
             out_dir=results_out_dir,
             require=(args.mode == "fast"),
+        )
+    if args.mode in ("v2", "all"):
+        run_v2_figures(
+            tables_dir=tables_dir,
+            out_dir=results_out_dir,
+            require=(args.mode == "v2"),
         )
 
 
