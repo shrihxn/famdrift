@@ -2374,7 +2374,7 @@ def _evaluate_random_regime(
 
     rand_artifacts: dict[str, Any] | None = None
 
-    for s_i, seed in enumerate(seeds):
+    for _s_i, seed in enumerate(seeds):
         t_s = time.perf_counter()
         sss = StratifiedShuffleSplit(n_splits=1, test_size=0.30, random_state=int(seed))
         tr_idx, te_idx = next(sss.split(X_all, y_all))

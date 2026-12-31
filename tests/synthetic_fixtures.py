@@ -314,7 +314,6 @@ def make_synthetic_kronodroid_frame(
     # Split test counts into 2017 / 2018 / 2019-2020 windows.
     n_2017 = int(round(n_test * 0.30))
     n_2018 = int(round(n_test * 0.43))
-    n_2019_2020 = n_test - n_2017 - n_2018
     # Concentrated 6/15/2018 campaign spike (~40% of 2018 rows).
     n_june15_target = max(1, int(round(n_2018 * 0.40)))
     # Keep track of indices assigned to 6/15/2018 so SMSreg + a few families dominate the spike.

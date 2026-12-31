@@ -212,11 +212,6 @@ def fig4_june15_scenarios(ms: pd.DataFrame, r3s: pd.DataFrame, out_dir: Path = O
     row_b = r3s[(r3s["scenario"] == "B_32_non_excl_fams_incl_6_15_2018") & (r3s["model"] == "ET18")].iloc[0]
     row_c = ms[(ms["regime"] == "temporal_le2016") & (ms["window"] == "POOLED_2017_2020_excl_6_15_2018") & (ms["model"] == "ET18")].iloc[0]
 
-    labels = [
-        "A: All 38 fams\nincl. 6/15/18 (n=8,921)",
-        "B: 32 shared fams\nincl. 6/15/18 (n=8,789)",
-        "C: 32 shared fams\nexcl. 6/15/18 (n=8,340)",
-    ]
     rows = [row_a, row_b, row_c]
     acc_m = [float(r["acc_mean"]) for r in rows]
     acc_lo = [float(r["acc_mean"]) - float(r["acc_date_ci_lo"]) for r in rows]
@@ -1263,7 +1258,6 @@ def _lookup_et500_all172_metrics(
     et18_vs_et500: pd.DataFrame | None,
     ext_ms: pd.DataFrame | None,
 ) -> dict[str, tuple[float, float, float]] | None:
-    empty_t = (np.nan, np.nan, np.nan)
     dedup_t = _lookup_metric_triplet(
         ext_ms,
         model="ET500_all172",
@@ -1819,7 +1813,7 @@ def fig10_v2_calibration_rejection_priors(
         if plotted_curves == 0:
             # Fallback for smaller/custom synthetic mocks
             styles = [(C_BLUE, "-", "o"), (C_SKY, "--", "s"), (C_VERMILION, "-", "^"), (C_ORANGE, "--", "D")]
-            for idx, ((m, c, w, sk), grp) in enumerate(rej_df.groupby(["model", "calibration", "window", "score_kind"], sort=False)):
+            for idx, ((m, _c, w, sk), grp) in enumerate(rej_df.groupby(["model", "calibration", "window", "score_kind"], sort=False)):
                 if idx >= 4:
                     break
                 win_tag = "Excl.SMS" if "excl_SMSreg" in str(w) else "Pooled"

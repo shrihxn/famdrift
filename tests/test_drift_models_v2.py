@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import sys
-import warnings
 
 import lightgbm as lgb
 import numpy as np
@@ -189,7 +188,7 @@ def test_collapse_exact_xy_summed_parity_precision_and_errors() -> None:
     y_big = np.array([big0, big1, big0], dtype=np.int64)
     w_big = np.array([1.2, 3.4, 2.8], dtype=np.float64)
     _, y_big_u, w_big_u = data_prep.collapse_exact_xy_summed(X_big, y_big, w_big)
-    assert {int(l): float(v) for l, v in zip(y_big_u, w_big_u)} == {
+    assert {int(lbl): float(v) for lbl, v in zip(y_big_u, w_big_u)} == {
         int(big0): pytest.approx(4.0),
         int(big1): pytest.approx(3.4),
     }
@@ -205,7 +204,7 @@ def test_collapse_exact_xy_summed_parity_precision_and_errors() -> None:
     w0 = np.array([0.5, 2.0, 1.5, 3.0], dtype=np.float64)
     X0_u, y0_u, w0_u = data_prep.collapse_exact_xy_summed(X0, y0, w0)
     assert X0_u.shape == (2, 0)
-    assert {int(l): float(v) for l, v in zip(y0_u, w0_u)} == {1: pytest.approx(5.0), 2: pytest.approx(2.0)}
+    assert {int(lbl): float(v) for lbl, v in zip(y0_u, w0_u)} == {1: pytest.approx(5.0), 2: pytest.approx(2.0)}
 
     # Shape / NaN validation errors
     with pytest.raises(ValueError):
@@ -889,3 +888,69 @@ def test_et_rich_regsld_ignores_mismatched_expcv_temp(monkeypatch: pytest.Monkey
         res_t50["q_hats"]["ET500_rich182_RegSLD_pooled"]["POOLED_2017_2020"],
         atol=1e-12,
     )
+
+
+def test_reg_sld_em_temp_flattening_amplifies_rare_class() -> None:
+    """Flattening probabilities (T > 1) amplifies tiny rare-class p/p_train ratios under weak prior_strength."""
+    from eval_utils import apply_ls_temperature_scaling
+
+    p_train = np.array([0.85, 0.149, 0.001], dtype=np.float64)
+    n_train = np.array([8500.0, 1490.0, 10.0], dtype=np.float64)
+    # Typical ET forest output: rare class carries small residual mass (0.015), common class dominates
+    probs_raw = np.tile([0.48, 0.505, 0.015], (1000, 1))
+    probs_flat = apply_ls_temperature_scaling(probs_raw, temp=1.8, eps=1e-3, prior=p_train)
+
+    assert probs_flat[:, 2].mean() > probs_raw[:, 2].mean()
+    _, q_raw = drift_models_v2.reg_sld_em(
+        probs_raw, p_train, n_train, eps_mix=1e-3, prior_strength=20.0, damp=0.5,
+    )
+    _, q_flat = drift_models_v2.reg_sld_em(
+        probs_flat, p_train, n_train, eps_mix=1e-3, prior_strength=20.0, damp=0.5,
+    )
+    assert q_flat[2] > q_raw[2]
+
+
+def test_compute_selective_metrics_max_prob_vs_neg_entropy() -> None:
+    probs = np.array([
+        [0.95, 0.025, 0.025],
+        [0.80, 0.10, 0.10],
+        [0.50, 0.45, 0.05],
+        [0.40, 0.30, 0.30],
+    ], dtype=np.float64)
+    y_true = np.array([0, 0, 1, 2], dtype=np.int64)
+    res_mp = drift_models_v2.compute_selective_metrics(
+        probs, y_true, score_kind="max_prob", taus=(0.0, 0.5, 0.9), coverages=(1.0, 0.5),
+    )
+    res_ne = drift_models_v2.compute_selective_metrics(
+        probs, y_true, score_kind="neg_entropy", taus=(0.0, 0.5), coverages=(1.0, 0.5),
+    )
+    # Exact discrete trapezoid for [1, 1, 0, 0] over cov=[0, 0.25, 0.5, 0.75, 1.0]:
+    # risk=[0, 0, 0, 1/3, 1/2] -> area = 0.25 * (0 + 0 + 1/6 + 5/12) = 7/48
+    assert np.isclose(res_mp["aurc"], 7.0 / 48.0)
+    assert np.isclose(res_ne["aurc"], 7.0 / 48.0)
+    assert np.isclose(res_mp["e_aurc"], res_mp["aurc"] - (0.5 + 0.5 * np.log(0.5)))
+    # At tau=0.9 only row 0 (correct) is retained -> 100% accuracy, 0.25 coverage
+    row_09 = next(r for r in res_mp["tau_rows"] if np.isclose(r["tau"], 0.9))
+    assert row_09["n_retained"] == 1
+    assert np.isclose(row_09["coverage"], 0.25)
+    assert np.isclose(row_09["retained_acc"], 100.0)
+    # Coverage target 0.5 retains top 2 rows (both correct)
+    cov_05 = next(r for r in res_mp["coverage_rows"] if np.isclose(r["target_coverage"], 0.5))
+    assert cov_05["n_retained"] == 2
+    assert np.isclose(cov_05["retained_acc"], 100.0)
+    with pytest.raises(ValueError):
+        drift_models_v2.compute_selective_metrics(probs, y_true, score_kind="unknown")
+
+
+def test_compute_aut_equal_span_vs_sample_weighted() -> None:
+    vals = [10.0, 40.0, 30.0]
+    counts = [100, 800, 100]
+    # Trapezoid over x=[0,1,2] / 2 = (0.5*10 + 40 + 0.5*30) / 2 = 30.0
+    assert np.isclose(drift_models_v2.compute_aut(vals, counts, weighting="equal_span"), 30.0)
+    # Sample-weighted = 0.1*10 + 0.8*40 + 0.1*30 = 36.0
+    assert np.isclose(drift_models_v2.compute_aut(vals, counts, weighting="sample_weighted"), 36.0)
+    assert np.isclose(drift_models_v2.compute_aut([42.5], weighting="equal_span"), 42.5)
+    with pytest.raises(ValueError):
+        drift_models_v2.compute_aut(vals, weighting="sample_weighted")
+    with pytest.raises(ValueError):
+        drift_models_v2.compute_aut(vals, weighting="bad_mode")

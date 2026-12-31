@@ -63,7 +63,6 @@ try:
         bootstrap_from_weights,
         build_date_cluster_boot_weights,
         build_shared_date_cluster_mult,
-        cm_metrics,
         point_metrics,
         seen_unseen_decomposition,
     )
@@ -88,7 +87,6 @@ except ImportError:  # pragma: no cover
         bootstrap_from_weights,
         build_date_cluster_boot_weights,
         build_shared_date_cluster_mult,
-        cm_metrics,
         point_metrics,
         seen_unseen_decomposition,
     )

@@ -62,7 +62,6 @@ try:
     from eval_utils import (
         BOOT_SEED,
         CANONICAL_BOOT_OFFSETS,
-        N_BOOT,
         aggregate_seed_and_boot_metrics,
         atomic_save_json,
         bootstrap_from_weights,
@@ -98,7 +97,6 @@ except ImportError:  # pragma: no cover
     from src.eval_utils import (
         BOOT_SEED,
         CANONICAL_BOOT_OFFSETS,
-        N_BOOT,
         aggregate_seed_and_boot_metrics,
         atomic_save_json,
         bootstrap_from_weights,

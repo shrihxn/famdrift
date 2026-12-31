@@ -1,0 +1,16 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+filterwarnings = [
+    "ignore:Stochastic Optimizer.*Maximum iterations:sklearn.exceptions.ConvergenceWarning",
+    "ignore:Got `batch_size` less than 1 or larger than sample size:UserWarning",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = ["data", "results"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B"]
+ignore = ["E501", "E402", "B905", "B028", "E702"]

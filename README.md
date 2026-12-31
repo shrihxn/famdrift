@@ -1,131 +1,127 @@
 # FAMDrift — Family-Level Android Malware Drift
 
-Reproducible benchmark measuring how exact-duplicate samples, shifting family priors, anomalous build dates, and tree-sampling variance drive accuracy collapse (`84.8%` → `28.1%`) in a static Android malware family classifier (`RFECV` + `ExtraTrees(18)`) across chronological KronoDroid splits (`2008–2020`).
+[![CI](https://github.com/shrihxn/famdrift/actions/workflows/ci.yml/badge.svg)](https://github.com/shrihxn/famdrift/actions/workflows/ci.yml)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-This is a **pipeline-level study** on KronoDroid's `172` pre-extracted static features (`6` manifest totals + `166` binary permissions). Because KronoDroid provides neither API-package features nor raw APKs, these results do not test MAPFam's API-package hypothesis.
+Reproducible benchmark measuring how duplicate leakage, shifting family priors, anomalous build dates, and tree-sampling variance drive accuracy collapse (`84.8%` → `28.1%`) in static Android malware family classification on KronoDroid (`2008–2020`, `172` static features: `6` manifest totals + `166` binary permissions).
 
-## Headline Results
+> **Scope:** Pipeline-level study on KronoDroid's pre-extracted static features (no API-package features or raw APKs). Full tables, confidence intervals, and caveats live in [docs/results.md](docs/results.md) and [docs/limitations.md](docs/limitations.md).
 
-Across `38,434` filtered KronoDroid real-device samples (`67` families; `29,513` train `<=2016`, `8,921` test `2017–2020`), exact `(vec, y)` compression collapses train rows `2.82×` (`29,513 → 10,481`) and unique test vectors `6.06×` (`8,921 → 1,472`). Full metrics and date-clustered 95% CIs are in [docs/results.md](docs/results.md) (`†` marks Macro-F1 estimates sitting in the bottom quarter of an upward-biased percentile bootstrap CI).
+## Headline Results (`POOLED_2017_2020`, `n=8,921`; `excl_SMSreg`, `n=4,335`)
 
-| Track | Model / Finding | Key Result | Runtime | Details |
-|---|---|---|---|---|
-| **Baseline (10-seed)** | `RFECV` `ET18` across splits | `84.83%` random → `54.76%` dedup-matched → `26.41%` dedup-temporal (`28.07 ± 3.76%` pooled; `41.37%` excl. `SMSreg`) | `4,608.2 s` (`~77 min`) | [results.md](docs/results.md) |
-| **Baseline (10-seed)** | Matched-35 dedup gap ladder | `54.76%` → `41.81%` (`-12.95` proportions) → `44.10%` (`+2.29` dates) → `26.41%` (`-17.69` time split) | `2,952.7 s` (`~49 min`) | [results.md](docs/results.md) |
-| **Baseline (10-seed)** | `ET18_all172` vs. `ET500_all172` | `34.64 ± 14.34%` (unstable; cite with `ET500`) vs. **`30.11 ± 0.99% [24.21, 36.24]`** | — | [limitations.md](docs/limitations.md) |
-| **Fast Track (10-seed)** | `ET200_u_p05_sel_mdi` / `ET200_u_tfidf` | **`29.95%`** pooled (`+1.88` vs `ET18`, `3.94 s/seed`); `ET200_u_tfidf` **`46.32%`** excl. `SMSreg` (`+4.95`) | `1,416.6 s` (`23.6 min` total¹) | [results.md](docs/results.md#fast-track-results-10-seed-benchmarkpy---mode-fast) |
-| **Fast Track (10-seed)** | `FastDriftBlend` | **`26.17%`** MF1 (`+2.53` vs `RF100`), **`30.10%`** dedup-temporal, **`89.39%`** `non_generic_63` (`57.99%` excl. `SMSreg`) | `28.54 s/seed` (`6.37×` vs base) | [results.md](docs/results.md#fast-track-results-10-seed-benchmarkpy---mode-fast) |
-| **Extended (Seed 42)** | `ET500_invdup_veclbl_p05` | **`32.51%`** pooled (`45.12%` excl. `SMSreg`), `82.23%` Top-3 / `86.03%` Top-5, `36.11%` equal-span AUT | `4,195.7 s` (`~70 min`) | [results.md](docs/results.md#extended-track-results-seed-42-extended_modelspy) |
-| **Extended (Seed 42)** | Calibration & rejection (`ET500_all172`) | `OOF_Sigmoid_CV3` ECE `0.193 → 0.148`; `TS16` AURC `0.550 → 0.518` (`54.55%` acc at `40%` cov.) | — | [results.md](docs/results.md#extended-track-results-seed-42-extended_modelspy) |
+| Track | Model | Pooled Acc (%) | Kappa (%) | Macro-F1 (%) | Excl. `SMSreg` (%) | Dedup Temp. (%) |
+|---|---|---:|---:|---:|---:|---:|
+| Baseline (10-seed) | `ET18` (`RFECV`) | 28.07 ± 3.76 | 14.60 | 21.56 | 41.37 | 26.41 |
+| Baseline (10-seed) | `ET500_all172` | 30.11 ± 0.99 | 14.81 | 23.73 | 40.91 | 29.76 |
+| Fast Track (10-seed) | `FastDriftBlend` | 27.61 | 14.47 | **26.17** | 45.60 | **30.10** |
+| `v2` Inductive (10-seed) | **`ET500_rich182`** | 29.68 ± 0.60 | 18.56 | 22.15 | **52.25** | 29.97 |
+| `v2` Inductive (10-seed) | `RF500_tfidf_u` | 29.59 ± 0.74 | 17.96 | 23.34 | 49.43 | 28.30 |
+| `v2` Label-Shift (10-seed)¹ | **`ET500_rich182_RegSLD_pooled`** | **53.51 ± 10.28** | **26.13** | 24.81 | 21.90 | 29.33 |
 
-¹ *Measured 10-seed `benchmark.py --mode fast` across all 5 regimes incl. `XGB_u_exact_b64` (`temporal_le2016`: `31.15 s/seed` = **`5.83×`**, or `12.67 s/seed` = **`14.35×`** excl. `XGB`, vs. baseline `181.75 s/seed`).*
+¹ *Uses unlabeled `X_batch` only (zero `y_test`). See [docs/limitations.md](docs/limitations.md) for the `SMSreg`-vs-`excl_SMSreg` trade-off and residual `Fjcon` variance (`q_hat = 0.103 ± 0.042`).*
 
-## Visual Overview
-
-All `12` figures live in [`results/figures/`](results/figures/) at full native resolution (displayed compactly below in landscape, square, and portrait layouts).
-
-<p align="center">
-  <img src="results/figures/fast_speed_vs_accuracy.png" alt="Fast Track vs. Baseline Speed-Accuracy Pareto Frontier" width="760">
-  <br><sub><b>Fast Track vs. Baseline Pareto frontier</b> — log-scale wall-clock time per seed vs. pooled/excl. <code>SMSreg</code> accuracy and Macro-F1 (10 seeds).</sub>
-</p>
+## Visual Highlights
 
 <table>
   <tr>
+    <td align="center" width="52%">
+      <img src="results/figures/v2_inductive_and_shift_comparison.png" alt="Dual-track v2 model comparison against baselines" width="460">
+      <br><sub><b>Dual-track <code>v2</code> comparison</b> — Baselines vs. Track 1 Inductive vs. Track 2 Label-Shift.</sub>
+    </td>
+    <td align="center" width="48%">
+      <img src="results/figures/v2_calibration_rejection_priors.png" alt="v2 calibration ECE, selective rejection, and label-shift priors" width="420">
+      <br><sub><b>Calibration, rejection &amp; priors</b> — ECE vs. coverage, AURC, and Track 2 <code>q_hat</code>.</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><b>Show baseline, fast-track &amp; extended plots</b> (12 more figures in <code>results/figures/</code>)</summary>
+<br>
+<p align="center">
+  <img src="results/figures/fast_speed_vs_accuracy.png" alt="Fast Track vs. Baseline Speed-Accuracy Pareto Frontier" width="720">
+  <br><sub><b>Fast Track Pareto frontier</b> — wall-clock time/seed vs. accuracy and Macro-F1.</sub>
+</p>
+<table>
+  <tr>
     <td align="center" width="50%">
-      <img src="results/figures/accuracy_across_splits.png" alt="ET18 accuracy across random, deduplicated, and time-ordered splits" width="355">
-      <br><sub><b>Accuracy across splits</b> — random, dedup, and time-ordered <code>ET(18)</code>.</sub>
+      <img src="results/figures/accuracy_across_splits.png" alt="ET18 accuracy across splits" width="350">
+      <br><sub><b>Accuracy across splits</b> — random, dedup, and temporal.</sub>
     </td>
     <td align="center" width="50%">
-      <img src="results/figures/dedup_gap_decomposition.png" alt="Four-step matched-35 dedup gap decomposition" width="375">
+      <img src="results/figures/dedup_gap_decomposition.png" alt="Matched-35 dedup gap ladder" width="365">
       <br><sub><b>Matched-35 dedup ladder</b> — <code>28.35</code>-pt gap decomposition.</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="results/figures/et18_vs_et500_variance.png" alt="ET18 vs ET500 variance comparison across 10 seeds" width="315">
-      <br><sub><b>Tree-sampling noise</b> — <code>ET(18)</code> vs. <code>ET(500)</code> (all 172 features).</sub>
+      <img src="results/figures/et18_vs_et500_variance.png" alt="ET18 vs ET500 variance" width="310">
+      <br><sub><b>Tree-sampling noise</b> — <code>ET(18)</code> vs. <code>ET(500)</code>.</sub>
     </td>
     <td align="center" width="50%">
-      <img src="results/figures/top3_family_shares.png" alt="Top-3 family share shift across windows" width="365">
+      <img src="results/figures/top3_family_shares.png" alt="Top-3 family shares" width="360">
       <br><sub><b>Family share shift</b> — <code>SMSreg</code> is <code>51.4%</code> of pooled test.</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="results/figures/june15_2018_scenarios.png" alt="6/15/2018 batch effect on pooled Accuracy and Macro-F1" width="355">
-      <br><sub><b>6/15/2018 batch effect</b> — pooled Acc &amp; Macro-F1 scenarios.</sub>
+      <img src="results/figures/june15_2018_scenarios.png" alt="6/15/2018 batch effect" width="350">
+      <br><sub><b>6/15/2018 batch effect</b> — pooled Acc &amp; Macro-F1.</sub>
     </td>
     <td align="center" width="50%">
-      <img src="results/figures/extended_model_comparison.png" alt="Extended benchmark temporal model and ablation comparison" width="335">
+      <img src="results/figures/extended_model_comparison.png" alt="Extended benchmark comparison" width="330">
       <br><sub><b>Extended benchmark (Seed 42)</b> — pooled Acc, excl. <code>SMSreg</code> &amp; MF1.</sub>
     </td>
   </tr>
 </table>
-
 <p align="center">
-  <img src="results/figures/extended_calibration_rejection_aut.png" alt="Extended probability calibration, risk-coverage abstention, and AUT" width="760">
-  <br><sub><b>Extended diagnostics (Seed 42)</b> — probability calibration (ECE), risk-coverage abstention (AURC), and window-weighted AUT.</sub>
+  <img src="results/figures/extended_calibration_rejection_aut.png" alt="Extended calibration, rejection, and AUT" width="720">
+  <br><sub><b>Extended diagnostics (Seed 42)</b> — ECE, risk-coverage abstention, and AUT.</sub>
 </p>
+</details>
 
 ## Quickstart
 
-Clone this repo and [aleguma/kronodroid](https://github.com/aleguma/kronodroid) into `data/kronodroid` (no APKs or datasets are redistributed; see [data/README.md](data/README.md)). Full script order, flags, and runtimes are in [docs/reproducing.md](docs/reproducing.md).
+Clone this repo (no APKs or datasets are redistributed; see [data/README.md](data/README.md)). Full script order and flags are in [docs/reproducing.md](docs/reproducing.md).
 
-**Windows (PowerShell):**
-```powershell
-git clone https://github.com/shrihxn/famdrift.git
-cd famdrift
-uv venv .venv --python 3.12
-uv pip install --python .venv\Scripts\python.exe -r requirements-lock.txt -r requirements-dev.txt
-
-# Fast synthetic unit tests (34 tests, no KronoDroid download needed)
-.venv\Scripts\python.exe -m pytest tests\ -v
-
-# Download KronoDroid and run the fast 10-seed track (~23.6 min incl. XGB; add --no-gbdt for faster run)
-git clone --depth 1 https://github.com/aleguma/kronodroid.git data/kronodroid
-.venv\Scripts\python.exe src\benchmark.py --mode fast
-.venv\Scripts\python.exe src\make_figures.py --mode fast
-
-# Optional: reproduce baseline tables (~77 min) or extended Seed-42 suite (~70 min)
-.venv\Scripts\python.exe src\benchmark.py --mode baseline --no-timing-diff
-.venv\Scripts\python.exe src\benchmark.py --mode extended --seeds 42
-.venv\Scripts\python.exe src\make_figures.py --mode all
-```
-
-**Linux / macOS (`bash`):**
 ```bash
 git clone https://github.com/shrihxn/famdrift.git && cd famdrift
 uv venv .venv --python 3.12
-uv pip install --python .venv/bin/python -r requirements-lock.txt -r requirements-dev.txt
-.venv/bin/python -m pytest tests/ -v
+uv pip install --python .venv/bin/python -r requirements-lock.txt -r requirements-dev.txt  # Windows: .venv\Scripts\python.exe
 
-git clone --depth 1 https://github.com/aleguma/kronodroid.git data/kronodroid
-.venv/bin/python src/benchmark.py --mode fast
-.venv/bin/python src/make_figures.py --mode fast
+# Run synthetic test suite (76 tests, no KronoDroid download needed) & lint
+.venv/bin/python -m pytest tests/ -v
+.venv/bin/python -m ruff check src tests
+
+# Synthetic CLI smoke run (no dataset required)
+.venv/bin/python src/fast_models.py --dataset synthetic --seeds 42 --skip-write --no-cache
+
+# Full KronoDroid runs (after cloning https://github.com/aleguma/kronodroid into data/kronodroid)
+.venv/bin/python src/benchmark.py --mode fast   # 10-seed fast track (~23.6 min)
+.venv/bin/python src/benchmark.py --mode v2     # 10-seed dual-track v2 (~2 h 23 min)
+.venv/bin/python src/make_figures.py --mode all
 ```
 
-## Repository Structure
+## Repository Map
 
-| Path | Contents |
+| Path | What's inside |
 |---|---|
-| `src/` | [`data_prep.py`](src/data_prep.py), [`audit_dataset.py`](src/audit_dataset.py), [`eval_utils.py`](src/eval_utils.py), [`benchmark.py`](src/benchmark.py) (CLI), [`fast_models.py`](src/fast_models.py), [`extended_models.py`](src/extended_models.py), [`family_matched_controls.py`](src/family_matched_controls.py), [`ablations_and_date_controls.py`](src/ablations_and_date_controls.py), [`feb29_sensitivity.py`](src/feb29_sensitivity.py), [`cv_and_batch_diagnostics.py`](src/cv_and_batch_diagnostics.py), [`label_consistency_probe.py`](src/label_consistency_probe.py), [`make_figures.py`](src/make_figures.py) |
-| `tests/` | `34` synthetic-data `pytest` unit, fast-model, and schema-regression tests ([`synthetic_fixtures.py`](tests/synthetic_fixtures.py)) |
-| [`docs/`](docs/results.md) | Markdown docs only: [`results.md`](docs/results.md), [`methodology.md`](docs/methodology.md), [`limitations.md`](docs/limitations.md), [`reproducing.md`](docs/reproducing.md), [`glossary.md`](docs/glossary.md) |
-| [`results/`](results/README.md) | Canonical & extended CSVs in `tables/`, text audits in `diagnostics/`, all `12` PNG plots in `figures/`, gitignored RFECV/selector/tuning caches in `cache/` |
-| [`data/`](data/README.md) | KronoDroid download instructions (gitignored) |
+| `src/` | CLI entry point [`benchmark.py`](src/benchmark.py), dual-track [`drift_models_v2.py`](src/drift_models_v2.py), baseline/control/fast/extended pipelines, and [`make_figures.py`](src/make_figures.py) |
+| `tests/` | `76` KronoDroid-free `pytest` unit, schema-regression, docs-link, audit-script, and synthetic E2E tests |
+| `docs/` | [`results.md`](docs/results.md), [`methodology.md`](docs/methodology.md), [`limitations.md`](docs/limitations.md), [`reproducing.md`](docs/reproducing.md), [`glossary.md`](docs/glossary.md) |
+| `results/` | Complete inventory in [`results/README.md`](results/README.md) (`27` CSVs, `9` text audits, `14` PNGs; `cache/` gitignored) |
+| `.github/` | Automated CI workflow ([`ci.yml`](.github/workflows/ci.yml)) and [`PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) |
 
 ## Key Caveats
 
-Full details and supporting numbers are in [docs/limitations.md](docs/limitations.md):
+1. **Duplicate & time-split effects:** The `28.35`-pt matched-35 dedup gap decomposes into `-12.95` pts family-proportion shift, `+2.29` pts date grouping, and `-17.69` pts time-ordered split effect (bundling drift with cross-family vector collisions).
+2. **Tree-sampling noise & CI precedence:** Cite `ET500_all172` (`30.11 ± 0.99%`) alongside `ET18` (`28.07 ± 3.76%`; no-RFECV `ET18_all172` spans `25.0–68.2%` across seeds). Prefer [`metrics_summary.csv`](results/tables/metrics_summary.csv) CIs.
+3. **Date clusters & Macro-F1 bias:** Keeping `'2/29/2008'` shifts pooled `ET18` (`32.28%` vs. `28.07%`); `'6/15/2018'` lifts Macro-F1 (`15.09%†` → `21.56%`).
+4. **`v2` trade-offs:** `ET500_rich182` wins inductive `excl_SMSreg` (`52.25%`) while multi-family stacking dilutes under drift (`38.70%`); `RegSLD` boosts pooled accuracy (`53.51%`) while trading off `excl_SMSreg` (`21.90%`).
 
-1. **Scope & unequal tuning:** Only `172` static manifest/permission features are used; baseline `LightGBM` was CV-tuned after default collapse (`29.35%` train acc) while tree baselines use defaults.
-2. **Time-ordered split effect vs. pure drift:** The `17.69`-pt dedup temporal drop bundles temporal evolution with cross-family vector collisions (`0%` recall on `Robtes`) and sampling shifts.
-3. **Tree-sampling noise & CI precedence:** Canonical `RFECV` `ET18` (`28.07 ± 3.76%`) differs from no-`RFECV` `ET18_all172` (`34.64 ± 14.34%`); `ET18` date CIs exclude between-seed variance. Always cite `ET500_all172` (`30.11 ± 0.99%`) alongside `ET18` and prefer [`metrics_summary.csv`](results/tables/metrics_summary.csv) CIs.
-4. **Macro-F1 CI bias & date clusters:** Sparse bootstrap draws drop rare `0%`-F1 families (`†` rows). Keeping `'2/29/2008'` shifts pooled `ET18` (`32.28%` vs. `28.07%`), and `'6/15/2018'` lifts pooled Macro-F1 from `15.09%`† to `21.56%`.
-5. **Extended / fast nuances:** `extended_models.py` results are single-seed (`42`); `LightGBM` collapses under `inv_dup` weights (`2.02%` / `13.17%`); `TF-IDF` boosts `excl_SMSreg` (`46.32%`) while slightly trailing pooled (`27.62%`); `non_generic_63` still retains `SMSreg` (`4,586 / 5,843` rows).
+## Citation & License
 
-## Citation, License & Releases
-
-- **License:** MIT ([LICENSE](LICENSE), `Copyright (c) 2026 shrihxn`).
-- **Citation:** See [CITATION.cff](CITATION.cff). Built on **KronoDroid** (Guerra-Manzanares et al., *Computers & Security* 110, 2021; definitions in [kronodroid_definitions.txt](results/diagnostics/kronodroid_definitions.txt) pending journal PDF verification), evaluating **MAPFam**'s static pipeline (Kumar et al., IEEE SIN 2021), and motivated by **TESSERACT** (Pendlebury et al., USENIX Security 2019).
-- **Release policy:** Only the latest GitHub release is kept on the Releases page; all historical git tags remain in git history ([docs/reproducing.md](docs/reproducing.md#5-release--tag-policy)).
+- **License:** MIT ([LICENSE](LICENSE)) · **Changes:** [CHANGELOG.md](CHANGELOG.md) · **Cite:** [CITATION.cff](CITATION.cff)
+- Built on **KronoDroid** (Guerra-Manzanares et al., *Computers & Security* 110, 2021; thesis-extract notes in [kronodroid_definitions.txt](results/diagnostics/kronodroid_definitions.txt)), evaluating **MAPFam**'s static pipeline (Kumar et al., IEEE SIN 2021), motivated by **TESSERACT** (Pendlebury et al., USENIX Security 2019).
+- **Release policy:** Only the latest GitHub release is shown on the Releases page; all historical git tags remain in git history ([docs/reproducing.md](docs/reproducing.md#5-release--tag-policy)).
